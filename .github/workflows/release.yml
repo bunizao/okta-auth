@@ -7,6 +7,8 @@ on:
     tags:
       - "py-v*"
       - "ts-v*"
+  # Tag release starts this on the new tag; a tag it pushes starts nothing by itself.
+  workflow_dispatch:
 
 permissions:
   contents: read
