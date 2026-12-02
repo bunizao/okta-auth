@@ -8,7 +8,7 @@ in ~/.okta-auth/sessions/.
 import json
 from typing import Optional
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
 from okta_auth.auth import session_store
@@ -18,7 +18,7 @@ from okta_auth.credential_store import load_credentials as load_stored_credentia
 from okta_auth.runtime_credentials import resolve_credentials
 from okta_auth.settings import load_settings, uses_keyring
 
-mcp = FastMCP("okta_auth")
+mcp = MCPServer("okta_auth")
 
 
 # ── Tools ─────────────────────────────────────────────────────────────────────
@@ -28,10 +28,10 @@ mcp = FastMCP("okta_auth")
     name="okta_login",
     annotations=ToolAnnotations(
         title="Okta SSO Login",
-        readOnlyHint=False,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=True,
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=True,
     ),
 )
 async def okta_login(
@@ -113,10 +113,10 @@ async def okta_login(
     name="okta_check_session",
     annotations=ToolAnnotations(
         title="Check Okta Session Validity",
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=True,
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=True,
     ),
 )
 async def okta_check_session(url: str) -> str:
@@ -139,10 +139,10 @@ async def okta_check_session(url: str) -> str:
     name="okta_list_sessions",
     annotations=ToolAnnotations(
         title="List Stored Sessions",
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=False,
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
     ),
 )
 async def okta_list_sessions() -> str:
@@ -163,10 +163,10 @@ async def okta_list_sessions() -> str:
     name="okta_delete_session",
     annotations=ToolAnnotations(
         title="Delete Stored Session",
-        readOnlyHint=False,
-        destructiveHint=True,
-        idempotentHint=True,
-        openWorldHint=False,
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=True,
+        open_world_hint=False,
     ),
 )
 async def okta_delete_session(url: str) -> str:
@@ -190,10 +190,10 @@ async def okta_delete_session(url: str) -> str:
     name="okta_get_cookies",
     annotations=ToolAnnotations(
         title="Get Session Cookies",
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=False,
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
     ),
 )
 async def okta_get_cookies(

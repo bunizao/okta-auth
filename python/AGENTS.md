@@ -63,7 +63,7 @@ src/okta_auth/
 │   ├── login.py          # perform_login / verify_session: core + session store
 │   └── session_store.py  # ~/.okta-auth/sessions/<host>.json (0600), device-tokens.json
 ├── cli.py          # okta: login, check, list, delete, cookies, config, globalprotect
-├── server.py       # okta-auth: FastMCP stdio server
+├── server.py       # okta-auth: MCPServer (mcp 2.x) stdio server
 ├── adapter.py      # ensure_login / get_cookies for other Python packages
 └── log.py          # stderr only
 tests/
