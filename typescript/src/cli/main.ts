@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { realpathSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Cookie } from "../cookies.js";
 import type { GlobalProtectInterface } from "../globalprotect.js";
 import type { LoginCredentials } from "./login.js";
@@ -42,6 +44,16 @@ class MissingCredentialsError extends Error {
     super(message);
     this.name = "MissingCredentialsError";
   }
+}
+
+export function formatJson(value: unknown, alwaysCompact = false): string {
+  return alwaysCompact || process.stdout.isTTY !== true ? JSON.stringify(value) : JSON.stringify(value, null, 2);
+}
+
+const quietProgress = (): void => {};
+
+export function progressReporter(json: boolean): (message: string) => void {
+  return json || process.stderr.isTTY !== true ? quietProgress : showProgress;
 }
 
 async function fastDataDir(): Promise<string> {
@@ -95,7 +107,7 @@ async function fastStatus(json: boolean): Promise<number> {
     }
   }
   if (json) {
-    console.log(JSON.stringify(sessions.map(({ url, savedAt, cookies, file }) => ({ url, savedAt, cookies: cookies.length, file })), null, 2));
+    console.log(formatJson(sessions.map(({ url, savedAt, cookies, file }) => ({ url, savedAt, cookies: cookies.length, file }))));
   } else if (!sessions.length) {
     console.log("No saved sessions.");
   } else {
@@ -148,12 +160,12 @@ async function fastCookies(url: string, json: boolean): Promise<number> {
     console.error(`okta-auth: no saved cookies for ${parsed.host}. Run: okta-auth login ${url}`);
     return 1;
   }
-  if (json) console.log(JSON.stringify(live, null, 2));
+  if (json) console.log(formatJson(live));
   else console.log(header);
   return 0;
 }
 
-async function main(argv: string[]): Promise<number> {
+export async function main(argv: string[]): Promise<number> {
   // Zero-import fast paths for --version, --help, status, and cookies.
   if (argv.length === 0) {
     console.log(USAGE);
@@ -224,19 +236,20 @@ async function main(argv: string[]): Promise<number> {
     case "export":
       return exportCredentials(values[EXPORT_FLAG] === true);
     default:
-      console.error(`okta-auth: unknown command "${command}"\n\n${USAGE}`);
+      console.error(`okta-auth: unknown command "${command}". Run 'okta-auth --help'.`);
       return 1;
   }
 }
 
 async function login(url: string, json: boolean, fromStdin: boolean): Promise<number> {
+  const onProgress = progressReporter(json);
   const [{ signInAndSave }, credentials] = await Promise.all([
     import("./login.js"),
-    fromStdin ? resolveCredentials(true) : Promise.resolve(() => resolveCredentials(false)),
+    fromStdin ? resolveCredentials(true, onProgress) : Promise.resolve(() => resolveCredentials(false, onProgress)),
   ]);
 
-  const { host, cookies, file } = await signInAndSave(url, credentials, showProgress);
-  if (json) console.log(JSON.stringify({ host, cookies, file }, null, 2));
+  const { host, cookies, file } = await signInAndSave(url, credentials, onProgress);
+  if (json) console.log(formatJson({ host, cookies, file }));
   else console.log(`Signed in to ${host}; saved ${cookies} cookies to ${file}`);
   return 0;
 }
@@ -248,17 +261,18 @@ async function globalProtect(server: string | undefined, iface: string | undefin
   if (iface !== undefined && iface !== "gateway" && iface !== "portal") {
     throw new TypeError('--interface must be "gateway" or "portal"');
   }
+  const onProgress = progressReporter(false);
   const [gp, store, { OktaSignInError }, { oktaSessionReadOptions }, stdinCreds] = await Promise.all([
     import("../globalprotect.js"),
     import("./store.js"),
     import("../errors.js"),
     import("./login.js"),
-    fromStdin ? resolveCredentials(true) : Promise.resolve(undefined),
+    fromStdin ? resolveCredentials(true, onProgress) : Promise.resolve(undefined),
   ]);
 
   let resolvedUsername: string | undefined = stdinCreds?.username;
   const lazyCreds = async () => {
-    const loaded = await resolveCredentials(false);
+    const loaded = await resolveCredentials(false, onProgress);
     resolvedUsername = loaded.username;
     return loaded;
   };
@@ -284,7 +298,7 @@ async function globalProtect(server: string | undefined, iface: string | undefin
       deviceToken: legacyDeviceToken,
       deviceTokens,
       oktaSession: oktaInfo.cookies.length ? oktaInfo.cookies : undefined,
-      onProgress: showProgress,
+      onProgress,
     });
   } catch (error) {
     if (error instanceof OktaSignInError) {
@@ -332,7 +346,7 @@ async function globalProtect(server: string | undefined, iface: string | undefin
   await Promise.all(writes);
 
   const { deviceToken: _, ...output } = result;
-  console.log(JSON.stringify({ server, ...output }, null, 2));
+  console.log(formatJson({ server, ...output }, true));
   return 0;
 }
 
@@ -355,7 +369,12 @@ async function exportCredentials(confirmed: boolean): Promise<number> {
     return 1;
   }
   const { readCredentials } = await import("./credentials.js");
-  const output = exportJson(await readCredentials({ onProgress: showProgress, totpSecret: true }));
+  const onProgress = progressReporter(false);
+  const creds = await readCredentials({ onProgress, totpSecret: true });
+  if (creds.providerError && onProgress === quietProgress) {
+    console.error(`okta-auth: ${creds.providerError}`);
+  }
+  const output = exportJson(creds);
   if (!output) {
     console.error("okta-auth: no username or password to export. Run `okta-auth setup` first.");
     return 1;
@@ -370,19 +389,23 @@ function showProgress(message: string): void {
   console.error(`okta-auth: ${message}...`);
 }
 
-async function resolveCredentials(fromStdin: boolean): Promise<LoginCredentials> {
+async function resolveCredentials(fromStdin: boolean, onProgress: (message: string) => void): Promise<LoginCredentials> {
   const { readCredentials, readCredentialsFromStdin, totpFrom1Password } = await import("./credentials.js");
-  const { username, password, totpSecret, totpRef } = await (fromStdin
+  const { username, password, totpSecret, totpRef, providerError } = await (fromStdin
     ? readCredentialsFromStdin()
-    : readCredentials({ onProgress: showProgress }));
+    : readCredentials({ onProgress }));
   if (username && password) {
-    return { username, password, totpSecret, ...(totpRef && { totpCode: totpFrom1Password(totpRef, showProgress) }) };
+    if (providerError && onProgress === quietProgress) {
+      console.error(`okta-auth: ${providerError}`);
+    }
+    return { username, password, totpSecret, ...(totpRef && { totpCode: totpFrom1Password(totpRef, onProgress) }) };
   }
   if (fromStdin) {
     throw new MissingCredentialsError("the JSON on stdin has no username or password");
   }
+  const detail = providerError ? `${providerError}. ` : "";
   throw new MissingCredentialsError(
-    "no credentials. Run `okta-auth setup`, or set OKTA_USERNAME and OKTA_PASSWORD " +
+    `${detail}no credentials. Run \`okta-auth setup\`, or set OKTA_USERNAME and OKTA_PASSWORD ` +
       "(and OKTA_TOTP_SECRET); see `okta-auth --help`.",
   );
 }
@@ -392,7 +415,7 @@ async function status(json: boolean): Promise<number> {
   const sessions = await listSessions();
   if (json) {
     const rows = sessions.map(({ url, savedAt, cookies, file }) => ({ url, savedAt, cookies: cookies.length, file }));
-    console.log(JSON.stringify(rows, null, 2));
+    console.log(formatJson(rows));
   } else if (!sessions.length) {
     console.log("No saved sessions.");
   } else {
@@ -412,7 +435,7 @@ async function cookies(url: string, json: boolean): Promise<number> {
     console.error(`okta-auth: no saved cookies for ${new URL(url).host}. Run: okta-auth login ${url}`);
     return 1;
   }
-  if (json) console.log(JSON.stringify(session.cookies, null, 2));
+  if (json) console.log(formatJson(session.cookies));
   else console.log(header);
   return 0;
 }
@@ -421,7 +444,7 @@ async function logout(url: string | undefined, json: boolean): Promise<number> {
   const { deleteSessions } = await import("./store.js");
   const removed = await deleteSessions(url === undefined ? undefined : checkUrl(url));
   const hosts = removed.map((session) => new URL(session.url).host);
-  if (json) console.log(JSON.stringify({ removed: hosts }, null, 2));
+  if (json) console.log(formatJson({ removed: hosts }));
   else if (!hosts.length) console.log(url ? `No saved session for ${new URL(url).host}.` : "No saved sessions.");
   else console.log(`Removed ${hosts.length === 1 ? "the session" : `${hosts.length} sessions`}: ${hosts.join(", ")}`);
   return 0;
@@ -437,18 +460,33 @@ function checkUrl(url: string): string {
   return url;
 }
 
-main(process.argv.slice(2)).then(
-  (code) => {
-    process.exitCode = code;
-  },
-  (error: unknown) => {
-    if (error instanceof Error && error.name === "OktaSignInError" && "code" in error) {
-      console.error(`okta-auth: ${(error as { code: string }).code}: ${error.message}`);
-      // 77 (EX_NOPERM) tells a supervising script to stop: a retry can lock the account.
-      process.exitCode = (error as { code: string }).code === "credentials_rejected" ? 77 : 1;
-      return;
-    }
-    console.error(`okta-auth: ${error instanceof Error ? error.message : String(error)}`);
-    process.exitCode = 1;
-  },
-);
+function isDirectExecution(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return (
+      pathToFileURL(realpathSync(entry)).href ===
+      pathToFileURL(realpathSync(fileURLToPath(import.meta.url))).href
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectExecution()) {
+  main(process.argv.slice(2)).then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (error: unknown) => {
+      if (error instanceof Error && error.name === "OktaSignInError" && "code" in error) {
+        console.error(`okta-auth: ${(error as { code: string }).code}: ${error.message}`);
+        // 77 (EX_NOPERM) tells a supervising script to stop: a retry can lock the account.
+        process.exitCode = (error as { code: string }).code === "credentials_rejected" ? 77 : 1;
+        return;
+      }
+      console.error(`okta-auth: ${error instanceof Error ? error.message : String(error)}`);
+      process.exitCode = 1;
+    },
+  );
+}

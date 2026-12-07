@@ -15,6 +15,10 @@ export interface StoredCredentials {
   // A 1Password reference to the TOTP field. Sign-in asks 1Password for the
   // current code through it, so the secret itself stays in 1Password.
   totpRef?: string;
+  // Set when an external credential provider (e.g. 1Password) failed so quiet /
+  // piped / JSON CLI modes still surface the provider error instead of only
+  // reporting missing credentials.
+  providerError?: string;
 }
 
 export interface ReadOptions {
@@ -53,6 +57,7 @@ export async function readCredentials(options: ReadOptions = {}): Promise<Stored
     const value = values[key];
     return value !== undefined && isOpRef(value) && (key !== "totp" || options.totpSecret);
   });
+  let providerError: string | undefined;
   if (toRead.length) {
     const names = toRead.map((key) => (key === "totp" ? "TOTP secret" : key));
     const what = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0];
@@ -62,7 +67,8 @@ export async function readCredentials(options: ReadOptions = {}): Promise<Stored
       toRead.forEach((key, index) => (values[key] = read[index]));
     } catch (error) {
       if (!(error instanceof OpError)) throw error;
-      progress(`Could not read the ${what} from 1Password: ${error.message}`);
+      providerError = `Could not read the ${what} from 1Password: ${error.message}`;
+      progress(providerError);
       for (const key of toRead) values[key] = undefined;
     }
   }
@@ -73,6 +79,7 @@ export async function readCredentials(options: ReadOptions = {}): Promise<Stored
     password: values.password || undefined,
     totpSecret: values.totp && !totpRef ? totpSecretOf(values.totp) : undefined,
     ...(totpRef && { totpRef }),
+    ...(providerError && { providerError }),
   };
 }
 
