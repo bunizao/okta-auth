@@ -121,10 +121,16 @@ describe("readTotpCode", () => {
     expect(calls).toEqual([["read", "--no-newline", `${REFS.OKTA_TOTP_SECRET}?attribute=otp`]]);
   });
 
-  it("computes the code itself when the field holds a plain secret", async () => {
+  it("computes the code itself when the field holds a plain secret and caches the mode", async () => {
     const op = fakeOp({ [REFS.OKTA_TOTP_SECRET]: SECRET });
 
     expect(await readTotpCode(REFS.OKTA_TOTP_SECRET, now, op.run)).toBe(await totp(SECRET, now()));
+    expect(op.calls.map((c) => c.args[0])).toEqual(["read", "inject"]);
+
+    // Second call skips the doomed `op read ?attribute=otp` subprocess.
+    op.calls.length = 0;
+    expect(await readTotpCode(REFS.OKTA_TOTP_SECRET, now, op.run)).toBe(await totp(SECRET, now()));
+    expect(op.calls.map((c) => c.args[0])).toEqual(["inject"]);
   });
 
   it("doesn't try again when op is missing", async () => {
@@ -136,6 +142,86 @@ describe("readTotpCode", () => {
 
     await expect(readTotpCode(REFS.OKTA_TOTP_SECRET, now, run)).rejects.toThrow("not installed");
     expect(calls).toBe(1);
+  });
+
+  it("never caches secret mode when fallback read returns an otpauth:// URI", async () => {
+    const calls: string[][] = [];
+    let failFirstRead = true;
+    const run: RunOp = async (args, stdin) => {
+      calls.push(args);
+      if (args[0] === "read") {
+        if (failFirstRead) {
+          failFirstRead = false;
+          throw new OpError("op read exited with status 1", 1);
+        }
+        return "654321";
+      }
+      return stdin!.replace(/\{\{ (.+?) \}\}/g, () => `otpauth://totp/Okta?secret=${SECRET}`);
+    };
+
+    expect(await readTotpCode(REFS.OKTA_TOTP_SECRET, now, run)).toBe(await totp(SECRET, now()));
+    expect(calls.map((c) => c[0])).toEqual(["read", "inject"]);
+
+    // Subsequent call must STILL try `?attribute=otp` first instead of downgrading to inject.
+    calls.length = 0;
+    expect(await readTotpCode(REFS.OKTA_TOTP_SECRET, now, run)).toBe("654321");
+    expect(calls.map((c) => c[0])).toEqual(["read"]);
+  });
+
+  it("evicts cached secret mode when totp computation rejects asynchronously", async () => {
+    const calls: string[][] = [];
+    let secretValue = SECRET;
+    let readSucceeds = false;
+    const run: RunOp = async (args, stdin) => {
+      calls.push(args);
+      if (args[0] === "read") {
+        if (!readSucceeds) throw new OpError("op read exited with status 1", 1);
+        return "999888";
+      }
+      return stdin!.replace(/\{\{ (.+?) \}\}/g, () => secretValue);
+    };
+
+    // Prime secret mode cache.
+    expect(await readTotpCode(REFS.OKTA_TOTP_SECRET, now, run)).toBe(await totp(SECRET, now()));
+    // Now return malformed base32 so async totp() rejects; cache must be evicted.
+    secretValue = "not-valid-base32!";
+    await expect(readTotpCode(REFS.OKTA_TOTP_SECRET, now, run)).rejects.toThrow(TypeError);
+
+    // Next call must probe `?attribute=otp` again because the stale cache entry was evicted.
+    calls.length = 0;
+    readSucceeds = true;
+    expect(await readTotpCode(REFS.OKTA_TOTP_SECRET, now, run)).toBe("999888");
+    expect(calls.map((c) => c[0])).toEqual(["read"]);
+  });
+
+  it("auto-recovers via ?attribute=otp when a cached secret ref is converted to a native OTP field", async () => {
+    const calls: string[][] = [];
+    let injectValue = SECRET;
+    let otpCode: string | undefined;
+    const run: RunOp = async (args, stdin) => {
+      calls.push(args);
+      if (args[0] === "read") {
+        if (!otpCode) throw new OpError("op read exited with status 1", 1);
+        return otpCode;
+      }
+      return stdin!.replace(/\{\{ (.+?) \}\}/g, () => injectValue);
+    };
+
+    // Prime cached "secret" mode from plain Base32 value.
+    expect(await readTotpCode(REFS.OKTA_TOTP_SECRET, now, run)).toBe(await totp(SECRET, now()));
+    expect(calls.map((c) => c[0])).toEqual(["read", "inject"]);
+
+    // Convert the same reference in 1Password to a native SHA-256 8-digit OTP field.
+    calls.length = 0;
+    injectValue = `otpauth://totp/Okta?secret=${SECRET}&algorithm=SHA256&digits=8&period=60`;
+    otpCode = "12345678";
+    expect(await readTotpCode(REFS.OKTA_TOTP_SECRET, now, run)).toBe("12345678");
+    expect(calls.map((c) => c[0])).toEqual(["inject", "read"]);
+
+    // Subsequent call uses newly cached "otp" mode directly.
+    calls.length = 0;
+    expect(await readTotpCode(REFS.OKTA_TOTP_SECRET, now, run)).toBe("12345678");
+    expect(calls.map((c) => c[0])).toEqual(["read"]);
   });
 });
 

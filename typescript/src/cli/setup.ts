@@ -8,6 +8,7 @@ import { saveKeychainConfig, saveOpConfig, readConfig } from "./config.js";
 import { readCredentials, saveToKeychain, totpFrom1Password } from "./credentials.js";
 import { signInAndSave } from "./login.js";
 import { itemRefs, listLoginItems, OpError, rankOktaItems, runOp, type RunOp } from "./onepassword.js";
+import { clearOktaSessions } from "./store.js";
 
 // `okta-auth setup`: a page on 127.0.0.1 that walks through choosing where the
 // credentials live and trying a sign-in. Only someone holding the URL's random
@@ -65,6 +66,7 @@ export async function startSetup(options: SetupOptions = {}): Promise<SetupServe
       if (!id || !vault) throw new TypeError("choose a 1Password item");
       const refs = await itemRefs({ id, vault: { id: vault, name: "" } }, run);
       const file = await saveOpConfig(refs);
+      await clearOktaSessions();
       return { file, totp: refs.totp !== undefined };
     },
     "POST /api/keychain": async (body) => {
@@ -74,6 +76,7 @@ export async function startSetup(options: SetupOptions = {}): Promise<SetupServe
       const totpSecret = text(body.totpSecret)?.replace(/\s+/g, "").toUpperCase();
       await (options.saveToKeychain ?? saveToKeychain)({ username, password, totpSecret });
       await saveKeychainConfig();
+      await clearOktaSessions();
       return { totp: totpSecret !== undefined };
     },
     "POST /api/test": async (body, res) => {
@@ -87,7 +90,11 @@ export async function startSetup(options: SetupOptions = {}): Promise<SetupServe
         const { username, password, totpSecret, totpRef } = await readCredentials({ onProgress: progress, runOp: run });
         if (!username || !password) throw new TypeError("no username or password saved yet");
         const totpCode = totpRef ? totpFrom1Password(totpRef, progress, run) : undefined;
-        const saved = await signInAndSave(url, { username, password, totpSecret, totpCode }, progress, options.fetch);
+        const saved = await signInAndSave(url, { username, password, totpSecret, totpCode }, progress, options.fetch, {
+          isDefaultAccount: !process.env.OKTA_USERNAME && !process.env.OKTA_PASSWORD,
+          // Always verify submitted credentials fresh against Okta during setup test.
+          useOktaSession: false,
+        });
         send({ ok: true, host: saved.host, cookies: saved.cookies });
       } catch (error) {
         send({ ok: false, ...describe(error) });

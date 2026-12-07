@@ -20,7 +20,7 @@
   ],
   "sideEffects": false,
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json && cp src/cli/setup.html dist/cli/",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && cp src/cli/setup.html dist/cli/ && node -e \"const fs=require('fs'),v=JSON.parse(fs.readFileSync('package.json','utf8')).version,p='dist/cli/main.js';fs.writeFileSync(p,fs.readFileSync(p,'utf8').replace(/const VERSION = \\\"[^\\\"]+\\\";/,'const VERSION = '+JSON.stringify(v)+';'));fs.chmodSync(p,0o755)\"",
     "check": "tsc --noEmit && tsc -p tsconfig.core.json",
     "test": "vitest run",
     "prepare": "npm run build",

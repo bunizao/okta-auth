@@ -22,6 +22,13 @@ export class OktaSignInError extends Error {
   // still looks like the same device. Non-enumerable: console.error, util.inspect
   // and JSON.stringify leave it out.
   declare readonly deviceToken?: string;
+  // The Okta IdP host that issued `deviceToken`, when reached before failure.
+  // Non-enumerable so error output stays unchanged.
+  declare readonly idpHost?: string;
+  // True when Okta definitively rejected a seeded `oktaSession` before IDX
+  // credentials were submitted (e.g. HTTP 401/403), signaling callers to evict
+  // that cached IdP session so the next attempt can recover cleanly.
+  declare readonly oktaSessionRejected?: boolean;
 
   constructor(
     readonly code: OktaSignInErrorCode,

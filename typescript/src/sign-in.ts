@@ -1,9 +1,11 @@
-import { Client, type Fetch, type Page } from "./client.js";
+import { Client, type Fetch, type Page, type ViaHop } from "./client.js";
 import type { Cookie } from "./cookies.js";
 import { OktaSignInError, where } from "./errors.js";
 import { isLoginPage, readSamlForm, readStateToken } from "./html.js";
 import { errorKeys, nextStep, type Credentials, type IdxState, type IdxStep, type Sends } from "./idx.js";
 import { base32Decode } from "./totp.js";
+
+export type CredentialsProvider = Credentials | (() => Promise<Credentials>);
 
 export interface SignInOptions {
   // A page on the target site that sends signed-out visitors to Okta,
@@ -11,17 +13,23 @@ export interface SignInOptions {
   // e.g. https://example.okta.com/app/example/exk1/sso/saml, for an app whose
   // sign-in starts at Okta (IdP-initiated SAML).
   url: string;
-  username: string;
-  password: string;
+  username?: string;
+  password?: string;
   // Base32 secret of a Google Authenticator (or Okta Verify TOTP) enrollment.
   totpSecret?: string;
   // Returns the current TOTP code, called only when Okta asks for one. Use it
   // instead of totpSecret when a password manager holds the secret and hands
   // out codes (1Password: `op read "op://…?attribute=otp"`). Wins over totpSecret.
   totpCode?: () => Promise<string>;
+  // Lazily resolves credentials only if Okta asks for IDX authentication (skipped
+  // completely when `oktaSession` already signs in).
+  credentials?: () => Promise<Credentials>;
   // The `deviceToken` from an earlier sign-in. Okta keys "new device" checks
   // and sign-on emails to it.
   deviceToken?: string;
+  // Additional device tokens keyed by Okta IdP host, so an app redirecting to
+  // a known Okta org still sends that org's DT cookie on the first request.
+  deviceTokens?: Record<string, string>;
   // `oktaSession` from an earlier result. While that session lasts, Okta skips
   // the password and one-time code. Each cookie only goes to its own host.
   oktaSession?: Cookie[];
@@ -48,6 +56,11 @@ export interface SignInResult {
   // Okta's session cookies, without DT. Pass them back as `oktaSession` to sign
   // in to another app without answering MFA again.
   oktaSession: Cookie[];
+  // The Okta IdP host used for sign-in, even if `oktaSession` is empty.
+  idpHost?: string;
+  // The IdP host that actually received a seeded Okta session cookie (non-enumerable),
+  // used to preserve account attribution across `app -> A -> B -> app` bounces.
+  readonly sourceIdpHost?: string;
 }
 
 const MAX_IDX_STEPS = 8;
@@ -62,25 +75,103 @@ export async function signIn(options: SignInOptions): Promise<SignInResult> {
   if (options.totpSecret !== undefined) base32Decode(options.totpSecret);
 
   const now = options.now ?? Date.now;
-  const client = new Client(options.fetch ?? ((input, init) => fetch(input, init)), now, options.deviceToken);
-  for (const cookie of options.oktaSession ?? []) client.jar.set(cookie);
-  // Okta's session cookies name Okta's host before any request reaches it.
-  if (options.oktaSession?.length) client.useIdp(options.oktaSession[0]!.domain);
-  return keepingDeviceToken(client, options.deviceToken, () => signInWith(client, target, options, now));
+  const oktaHosts = new Set<string>();
+  for (const cookie of options.oktaSession ?? []) oktaHosts.add(cookie.domain);
+  const client = new Client(
+    options.fetch ?? ((input, init) => fetch(input, init)),
+    now,
+    options.deviceToken,
+    options.deviceTokens,
+    oktaHosts.size ? oktaHosts : undefined,
+  );
+  seedOktaSession(client, options.oktaSession, oktaHosts, target.hostname);
+  return keepingDeviceToken(
+    client,
+    options.deviceToken,
+    () => signInWith(client, target, options, oktaHosts, now),
+    options.deviceTokens,
+  );
 }
 
-async function signInWith(client: Client, target: URL, options: SignInOptions, now: () => number): Promise<SignInResult> {
+export function seedOktaSession(
+  client: Client,
+  oktaSession: Cookie[] | undefined,
+  oktaHosts: ReadonlySet<string>,
+  targetHost?: string,
+): void {
+  if (!oktaSession?.length) return;
+  for (const cookie of oktaSession) {
+    // Normalize Playwright/Python session cookie sentinel (`expires: -1` / `<= 0`).
+    const expires = cookie.expires !== undefined && cookie.expires > 0 ? cookie.expires : undefined;
+    client.recordSeededOktaCookie({ ...cookie, expires });
+  }
+  // Pre-set Okta's host tentatively so DT goes on the first request and OIDC
+  // bounces know the IdP host; confirmed later if an actual IdP is reached.
+  if (targetHost && oktaHosts.has(targetHost)) client.useIdp(targetHost, false);
+  else if (oktaHosts.size === 1) client.useIdp(oktaSession[0]!.domain, false);
+}
+
+export function credentialsProviderOf(options: {
+  username?: string;
+  password?: string;
+  totpSecret?: string;
+  totpCode?: () => Promise<string>;
+  credentials?: () => Promise<Credentials>;
+}): CredentialsProvider {
+  if (options.credentials) {
+    const load = options.credentials;
+    return async () => {
+      const creds = await load();
+      if (creds.totpSecret !== undefined) base32Decode(creds.totpSecret);
+      return creds;
+    };
+  }
+  return {
+    username: options.username ?? "",
+    password: options.password ?? "",
+    totpSecret: options.totpSecret,
+    totpCode: options.totpCode,
+  };
+}
+
+async function signInWith(
+  client: Client,
+  target: URL,
+  options: SignInOptions,
+  oktaHosts: ReadonlySet<string>,
+  now: () => number,
+): Promise<SignInResult> {
   const progress = options.onProgress ?? (() => {});
   progress(`Opening ${target.hostname}`);
   const first = await submitSamlRequest(client, await client.follow(target));
   // Okta already had a session and sent us straight back to the app (OIDC apps
-  // do this; SAML apps answer with the SAML form instead).
-  const bounced = first.url.hostname === target.hostname && (first.via ?? []).some((host) => host !== target.hostname);
-  const acs = bounced && isSignedIn(first) ? first : await handOff(client, first, options, now, progress);
-  const signedIn = {
-    deviceToken: deviceTokenOf(client, options.deviceToken),
-    landingUrl: acs.url.href,
-    oktaSession: client.idpHost ? client.jar.list(client.idpHost).filter((cookie) => cookie.name !== "DT") : [],
+  // do this; SAML apps answer with the SAML form instead). Pick the LAST Okta
+  // IdP host in the redirect chain — including a previously unseen custom Okta
+  // domain reached after a known Okta host — while rejecting plain CDN bounces.
+  const viaIdp = selectBounceIdp(first, target.hostname, client, oktaHosts);
+  const bounced = first.url.origin === target.origin && viaIdp !== undefined;
+  const bouncedSignedIn = bounced && isSignedIn(first);
+  if (bouncedSignedIn && viaIdp) {
+    client.useIdp(viaIdp, true);
+  }
+  const acs = bouncedSignedIn
+    ? first
+    : await handOff(client, first, credentialsProviderOf(options), now, progress, oktaHosts);
+
+  const buildResult = (cookies: Cookie[]): SignInResult => {
+    const out: SignInResult = {
+      cookies,
+      deviceToken: deviceTokenOf(client, options.deviceToken, options.deviceTokens),
+      landingUrl: acs.url.href,
+      // Read surviving live non-DT IdP cookies at completion (after final target
+      // verification) so cookies that expired during verification are never saved.
+      oktaSession: client.idpHost ? client.jar.list(client.idpHost).filter((cookie) => cookie.name !== "DT") : [],
+      idpHost: client.idpHost,
+    };
+    if (client.seededIdpHost) {
+      Object.defineProperty(out, "sourceIdpHost", { value: client.seededIdpHost });
+    }
+    return out;
   };
 
   // An Okta app link: the app has no page of its own to ask again, so where the
@@ -92,30 +183,91 @@ async function signInWith(client: Client, target: URL, options: SignInOptions, n
         `${where(target)} led to ${where(acs.url)} (${acs.status}) instead of the app after the SAML post`,
       );
     }
-    return { cookies: client.jar.list(acs.url.hostname), ...signedIn };
+    return buildResult(client.jar.list(acs.url.hostname));
   }
 
   progress(`Checking that ${target.hostname} is signed in`);
-  // The target must finish with a successful response, without a login form.
+  // Always verify the original target URL after ACS/OIDC handoff so callbacks
+  // returning 200 with callback-scoped or unusable cookies cannot false-positive.
   const check = await client.follow(target);
-  if (check.url.hostname !== target.hostname || check.status < 200 || check.status >= 300 || isLoginPage(check.body)) {
+  if (check.url.hostname !== target.hostname || !isSignedIn(check)) {
     throw new OktaSignInError(
       "handoff_failed",
       `${where(target)} is still not signed in after the SAML post ` +
         `(${where(acs.url)} answered ${acs.status}; ${where(target)} now leads to ${where(check.url)}, ${check.status})`,
     );
   }
+  const checkViaIdp = selectBounceIdp(check, target.hostname, client, oktaHosts);
+  if (checkViaIdp) {
+    client.useIdp(checkViaIdp, true);
+  }
 
-  return { cookies: client.jar.list(target.hostname), ...signedIn };
+  return buildResult(client.jar.list(target.hostname));
+}
+
+function isKnownOktaHost(host: string, client: Client, oktaHosts: ReadonlySet<string>): boolean {
+  return (
+    (client.hasConfirmedIdp && host === client.idpHost) ||
+    client.hasConfirmedIdpHost(host) ||
+    oktaHosts.has(host) ||
+    /(^|\.)okta(preview|-emea)?\.com$/i.test(host)
+  );
+}
+
+function selectBounceIdp(
+  page: Page,
+  targetHost: string,
+  client: Client,
+  oktaHosts: ReadonlySet<string>,
+): string | undefined {
+  const hops: ViaHop[] =
+    page.viaHops ??
+    (page.via ?? []).map((host) => ({
+      host,
+      hasOktaHeader: false,
+      setOktaCookie: false,
+      setAnyCookie: false,
+      isAuthEndpoint: false,
+    }));
+  const isAnchorHop = (hop: ViaHop): boolean =>
+    hop.host !== targetHost &&
+    (isKnownOktaHost(hop.host, client, oktaHosts) ||
+      hop.hasOktaHeader ||
+      (hop.isAuthEndpoint && (hop.setOktaCookie || hop.setAnyCookie)));
+  const firstAnchorIdx = hops.findIndex(isAnchorHop);
+  if (firstAnchorIdx < 0) return undefined;
+  for (let i = hops.length - 1; i >= firstAnchorIdx; i--) {
+    const hop = hops[i]!;
+    if (hop.host === targetHost) continue;
+    if (isAnchorHop(hop) || (i > firstAnchorIdx && hop.setOktaCookie)) {
+      return hop.host;
+    }
+  }
+  return undefined;
 }
 
 // Runs a sign-in and, if it fails, puts the device token Okta issued on the error.
-export async function keepingDeviceToken<T>(client: Client, previous: string | undefined, run: () => Promise<T>): Promise<T> {
+export async function keepingDeviceToken<T>(
+  client: Client,
+  previous: string | undefined,
+  run: () => Promise<T>,
+  deviceTokens?: Record<string, string>,
+): Promise<T> {
   try {
     return await run();
   } catch (error) {
-    const token = deviceTokenOf(client, previous);
-    if (error instanceof OktaSignInError && token) Object.defineProperty(error, "deviceToken", { value: token });
+    if (error instanceof OktaSignInError) {
+      const idpHost = error.idpHost ?? client.idpHost;
+      if (idpHost && !error.idpHost) {
+        Object.defineProperty(error, "idpHost", { value: idpHost });
+      }
+      const token = idpHost
+        ? (client.jar.get(idpHost, "DT")?.value ??
+          deviceTokens?.[idpHost.toLowerCase()] ??
+          (client.ownsScalarDeviceToken(idpHost) ? previous : undefined))
+        : undefined;
+      if (token) Object.defineProperty(error, "deviceToken", { value: token });
+    }
     throw error;
   }
 }
@@ -141,7 +293,7 @@ async function submitSamlRequest(client: Client, page: Page): Promise<Page> {
   if (!form) return page;
   const url = new URL(form.action, page.url);
   // The SAMLRequest travels in the body, so Client.send can't spot Okta itself.
-  client.useIdp(url.hostname);
+  client.useIdp(url.hostname, true);
   return client.follow(url, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -155,24 +307,40 @@ async function submitSamlRequest(client: Client, page: Page): Promise<Page> {
 export async function handOff(
   client: Client,
   page: Page,
-  credentials: Credentials,
+  credentials: CredentialsProvider,
   now: () => number,
   progress: Progress = () => {},
+  oktaHosts?: ReadonlySet<string>,
 ): Promise<Page> {
-  if (page.status >= 400) throw httpError(page.status, page.url);
+  if (page.status >= 400) {
+    const error = httpError(page.status, page.url);
+    // Definitive pre-IDX auth rejection (HTTP 401/403 only — never 404 on a
+    // retired app link) when a persisted non-DT Okta session cookie was
+    // ACTUALLY transmitted on this request (matching host AND RFC 6265 path):
+    // record the exact rejecting host on `error.idpHost` so callers evict only
+    // the slot that was actually rejected.
+    if ((page.status === 401 || page.status === 403) && page.sentSeededOktaCookie && oktaHosts?.has(page.url.hostname)) {
+      client.useIdp(page.url.hostname, true);
+      Object.defineProperty(error, "idpHost", { value: page.url.hostname });
+      Object.defineProperty(error, "oktaSessionRejected", { value: true });
+    }
+    throw error;
+  }
 
-  if (!readSamlForm(page.body)) {
+  let form = readSamlForm(page.body);
+  if (!form) {
     const stateToken = readStateToken(page.body, page.url);
-    client.useIdp(page.url.hostname);
+    client.useIdp(page.url.hostname, true);
+    const resolved = typeof credentials === "function" ? await credentials() : credentials;
     progress(`Signing in at ${page.url.hostname}`);
-    page = await authenticate(client, page.url.origin, stateToken, credentials, now, progress);
+    page = await authenticate(client, page.url.origin, stateToken, resolved, now, progress);
+    form = readSamlForm(page.body);
   } else {
     // Okta already had a session and answered with the SAML form straight away.
-    client.useIdp(page.url.hostname);
+    client.useIdp(page.url.hostname, true);
     progress(`${page.url.hostname} already has a session`);
   }
 
-  const form = readSamlForm(page.body);
   // OIDC and other redirect-based apps: Okta's success link already led back to
   // the app, which is where the hand-off ends.
   if (!form && client.idpHost && page.url.hostname !== client.idpHost) return page;
@@ -188,10 +356,18 @@ export async function handOff(
   });
 }
 
-// Okta's DT cookie after this sign-in, or the one the caller passed in.
-export function deviceTokenOf(client: Client, previous: string | undefined): string | undefined {
+// Okta's DT cookie after this sign-in, or the caller's token for the exact IdP host.
+export function deviceTokenOf(
+  client: Client,
+  previous: string | undefined,
+  deviceTokens?: Record<string, string>,
+): string | undefined {
   const current = client.idpHost ? client.jar.get(client.idpHost, "DT")?.value : undefined;
-  return current ?? previous;
+  if (current) return current;
+  if (client.idpHost && deviceTokens?.[client.idpHost.toLowerCase()]) {
+    return deviceTokens[client.idpHost.toLowerCase()];
+  }
+  return client.idpHost && client.ownsScalarDeviceToken(client.idpHost) ? previous : undefined;
 }
 
 // Walks the IDX remediations until Okta reports success, then follows Okta's
