@@ -2,36 +2,104 @@
 
 from __future__ import annotations
 
-import argparse
-import asyncio
-import json
+import importlib
+import os
 import sys
-from collections.abc import Awaitable, Callable
-from getpass import getpass
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any
 
-from okta_auth.auth import session_store
-from okta_auth.auth.login import perform_login, verify_session
-from okta_auth.config_wizard import ConfigWizard
-from okta_auth.core import OktaSignInError, sign_in_globalprotect
-from okta_auth.credential_store import (
-    CredentialStoreError,
-    StoredCredentials,
-    clear_credentials,
-    get_store_status,
-)
-from okta_auth.credential_store import load_credentials as load_stored_credentials
-from okta_auth.export import EXPORT_FLAG, export_json, export_refusal
-from okta_auth.runtime_credentials import resolve_credentials
-from okta_auth.settings import (
-    AppSettings,
-    clear_op_env_file,
-    clear_settings,
-    describe_settings,
-    load_settings,
-    uses_keyring,
-)
-from okta_auth.setup_server import open_browser, start_setup
+if TYPE_CHECKING:
+    import argparse
+    from collections.abc import Awaitable, Callable, Sequence
+
+    from okta_auth.settings import AppSettings
+
+EXPORT_FLAG = "dangerously-print-password-and-totp-secret"
+
+
+def _package_version() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("okta-auth-cli")
+    except PackageNotFoundError:
+        import re
+        from pathlib import Path
+
+        pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+        try:
+            match = re.search(r'^version\s*=\s*"([^"]+)"', pyproject.read_text("utf-8"), re.M)
+            if match:
+                return match.group(1)
+        except OSError:
+            pass
+        return "0.0.0+unknown"
+
+
+_HELP_TEXT = """usage: okta [-h]
+            {login,check,list,delete,cookies,globalprotect,config,setup,export} ...
+
+Interactive Okta CLI for login and local session management.
+
+positional arguments:
+  {login,check,list,delete,cookies,globalprotect,config,setup,export}
+    login               Authenticate to a URL and save the session locally.
+    check               Verify whether a stored session is still valid.
+    list                List saved sessions.
+    delete              Delete a stored session.
+    cookies             Show cookies from a stored session.
+    globalprotect       Sign in to a GlobalProtect portal or gateway; print
+                        OpenConnect's one-time cookie.
+    config              Open the interactive credential wizard or inspect
+                        stored configuration.
+    setup               Choose where your Okta credentials live and try a
+                        sign-in, in the browser.
+    export              Print the password and TOTP secret as JSON, for a
+                        program that signs in itself.
+
+options:
+  -h, --help            show this help message and exit
+"""
+
+_LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
+    "session_store": ("okta_auth.auth.session_store", None),
+    "perform_login": ("okta_auth.auth.login", "perform_login"),
+    "verify_session": ("okta_auth.auth.login", "verify_session"),
+    "ConfigWizard": ("okta_auth.config_wizard", "ConfigWizard"),
+    "OktaSignInError": ("okta_auth.core.errors", "OktaSignInError"),
+    "sign_in_globalprotect": ("okta_auth.core.globalprotect", "sign_in_globalprotect"),
+    "CredentialStoreError": ("okta_auth.credential_store", "CredentialStoreError"),
+    "StoredCredentials": ("okta_auth.credential_store", "StoredCredentials"),
+    "clear_credentials": ("okta_auth.credential_store", "clear_credentials"),
+    "get_store_status": ("okta_auth.credential_store", "get_store_status"),
+    "load_stored_credentials": ("okta_auth.credential_store", "load_credentials"),
+    "export_json": ("okta_auth.export", "export_json"),
+    "export_refusal": ("okta_auth.export", "export_refusal"),
+    "resolve_credentials": ("okta_auth.runtime_credentials", "resolve_credentials"),
+    "AppSettings": ("okta_auth.settings", "AppSettings"),
+    "clear_op_env_file": ("okta_auth.settings", "clear_op_env_file"),
+    "clear_settings": ("okta_auth.settings", "clear_settings"),
+    "describe_settings": ("okta_auth.settings", "describe_settings"),
+    "load_settings": ("okta_auth.settings", "load_settings"),
+    "uses_keyring": ("okta_auth.settings", "uses_keyring"),
+    "open_browser": ("okta_auth.setup_server", "open_browser"),
+    "start_setup": ("okta_auth.setup_server", "start_setup"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    mod = importlib.import_module(module_name)
+    value = mod if attr_name is None else getattr(mod, attr_name)
+    globals()[name] = value
+    return value
+
+
+def _attr(name: str) -> Any:
+    return getattr(sys.modules[__name__], name)
+
 
 COMMANDS = {
     "login",
@@ -45,12 +113,16 @@ COMMANDS = {
     "export",
 }
 
+_ASYNC_COMMANDS = {"login", "check", "globalprotect", "setup"}
+
 # Okta rejected the username or password (EX_NOPERM). A supervising script should
 # stop rather than retry: repeated attempts lock the account.
 EXIT_CREDENTIALS_REJECTED = 77
 
 
 def build_parser() -> argparse.ArgumentParser:
+    import argparse
+
     parser = argparse.ArgumentParser(
         prog="okta",
         description="Interactive Okta CLI for login and local session management.",
@@ -140,17 +212,102 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
-    parser = build_parser()
+
+    if raw_args and raw_args[0] in {"-V", "--version"}:
+        if len(raw_args) > 1:
+            print(
+                f"okta: error: unrecognized arguments: {' '.join(raw_args[1:])}",
+                file=sys.stderr,
+            )
+            return 2
+        print(_package_version())
+        return 0
 
     if raw_args and raw_args[0] in {"-h", "--help"}:
-        parser.print_help()
+        if len(raw_args) > 1:
+            print(
+                f"okta: error: unrecognized arguments: {' '.join(raw_args[1:])}",
+                file=sys.stderr,
+            )
+            return 2
+        print(_HELP_TEXT, end="")
         return 0
+
+    # Ultra-fast path for simple sync subcommands without importing argparse (~12ms saved).
+    if raw_args == ["list"] or raw_args == ["list", "--json"]:
+        return _run_list(_fast_args(command="list", json="--json" in raw_args))
+    if (
+        raw_args
+        and raw_args[0] == "cookies"
+        and not any(a in {"-h", "--help"} for a in raw_args[1:])
+    ):
+        parsed_cookies = _parse_fast_cookies(raw_args[1:])
+        if parsed_cookies is not None:
+            return _run_cookies(parsed_cookies)
+
+    parser = build_parser()
 
     if not raw_args or raw_args[0] not in COMMANDS:
         raw_args.insert(0, "login")
 
     args = parser.parse_args(raw_args)
+    if args.command not in _ASYNC_COMMANDS:
+        return _run_sync(args)
+
+    import asyncio
+
     return asyncio.run(run_cli(args))
+
+
+class _SimpleArgs:
+    """Lightweight argparse.Namespace stand-in for fast-path sync commands."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.__dict__.update(kwargs)
+
+
+def _fast_args(**kwargs: Any) -> Any:
+    return _SimpleArgs(**kwargs)
+
+
+def _parse_fast_cookies(rest: list[str]) -> Any:
+    url: str | None = None
+    domain: str | None = None
+    use_json = False
+    i = 0
+    while i < len(rest):
+        arg = rest[i]
+        if arg == "--json":
+            use_json = True
+        elif arg == "--domain" and i + 1 < len(rest):
+            domain = rest[i + 1]
+            i += 1
+        elif arg.startswith("--domain="):
+            domain = arg.split("=", 1)[1]
+        elif arg.startswith("-"):
+            return None
+        elif url is None:
+            url = arg
+        else:
+            return None
+        i += 1
+    if url is None:
+        return None
+    return _SimpleArgs(command="cookies", url=url, domain=domain, json=use_json)
+
+
+def _run_sync(args: argparse.Namespace) -> int:
+    if args.command == "list":
+        return _run_list(args)
+    if args.command == "delete":
+        return _run_delete(args)
+    if args.command == "cookies":
+        return _run_cookies(args)
+    if args.command == "config":
+        return _run_config(args)
+    if args.command == "export":
+        return _run_export(args)
+    raise AssertionError(f"Unsupported sync command: {args.command}")
 
 
 async def run_cli(args: argparse.Namespace) -> int:
@@ -158,37 +315,64 @@ async def run_cli(args: argparse.Namespace) -> int:
         return await _run_login(args)
     if args.command == "check":
         return await _run_check(args)
-    if args.command == "list":
-        return _run_list(args)
-    if args.command == "delete":
-        return _run_delete(args)
-    if args.command == "cookies":
-        return _run_cookies(args)
     if args.command == "globalprotect":
         return await _run_globalprotect(args)
-    if args.command == "config":
-        return _run_config(args)
     if args.command == "setup":
         return await _run_setup()
-    if args.command == "export":
-        return _run_export(args)
-    raise AssertionError(f"Unsupported command: {args.command}")
+    return _run_sync(args)
 
 
 async def _run_login(args: argparse.Namespace) -> int:
     _warn_ignored(args, "headed", "timeout_ms", "settle_ms")
-    stored_settings = load_settings()
+    stored_settings = _attr("load_settings")()
     url = _require_value(args.url or stored_settings.default_url, "Target URL", secret=False)
-    username, password, totp_secret, totp_code = _resolve_credentials(args, stored_settings)
 
-    result = await perform_login(
-        url=url,
-        username=username,
-        password=password,
-        totp_secret=totp_secret,
-        totp_code=totp_code,
-        progress=_show_progress,
+    perform_login_fn = _attr("perform_login")
+    from okta_auth.auth import login as login_mod
+
+    store = _attr("session_store")
+    is_real_login = perform_login_fn is login_mod.perform_login
+    req_user, explicit = login_mod.okta_session_read_options(
+        username=args.username,
+        password=args.password,
     )
+    # When a live Okta IdP session matching the active account is persisted on disk
+    # and no explicit credentials were passed, defer Keychain/1Password resolution
+    # until IDX actually requires it.
+    defer_creds = (
+        is_real_login
+        and not args.username
+        and not args.password
+        and bool(store.read_okta_session(url, username=req_user, explicit_credentials=explicit))
+    )
+    if defer_creds:
+        from okta_auth.core.idx import Credentials
+
+        async def lazy_credentials() -> Credentials:
+            username, password, totp_secret, totp_code = _resolve_credentials(args, stored_settings)
+            return Credentials(username, password, totp_secret, totp_code)
+
+        result = await perform_login_fn(
+            url=url,
+            credentials_resolver=lazy_credentials,
+            progress=_show_progress,
+            is_default_account=not explicit,
+        )
+    else:
+        username, password, totp_secret, totp_code, from_store = _resolve_credentials_with_source(
+            args, stored_settings
+        )
+        login_kwargs: dict[str, Any] = {
+            "url": url,
+            "username": username,
+            "password": password,
+            "totp_secret": totp_secret,
+            "totp_code": totp_code,
+            "progress": _show_progress,
+        }
+        if is_real_login:
+            login_kwargs["is_default_account"] = not explicit and from_store
+        result = await perform_login_fn(**login_kwargs)
     exit_code = _print_result(
         result,
         use_json=args.json,
@@ -203,21 +387,93 @@ async def _run_login(args: argparse.Namespace) -> int:
 
 async def _run_globalprotect(args: argparse.Namespace) -> int:
     """Always prints JSON, for a script that hands `cookie` to OpenConnect on stdin.
-    Nothing is saved but the device token; the cookie works once."""
-    username, password, totp_secret, totp_code = _resolve_credentials(args, load_settings())
+    Saves the device token, Okta SSO session, and winning interface; the VPN cookie works once."""
+    stored_settings = _attr("load_settings")()
     token_key = f"https://{args.server}/"
-    try:
-        result = await sign_in_globalprotect(
-            server=args.server,
-            interface=args.interface,
+    gp_fn = _attr("sign_in_globalprotect")
+    okta_error_cls = _attr("OktaSignInError")
+    from okta_auth.auth import login as login_mod
+    from okta_auth.core import globalprotect as gp_mod
+
+    store = _attr("session_store")
+    is_real_gp = gp_fn is gp_mod.sign_in_globalprotect
+    req_user, explicit = login_mod.okta_session_read_options(
+        username=args.username,
+        password=args.password,
+    )
+    okta_session, okta_users, okta_revisions = (
+        store.read_okta_session_state(token_key, username=req_user, explicit_credentials=explicit)
+        if is_real_gp
+        else ([], {}, {})
+    )
+    defer_creds = is_real_gp and not args.username and not args.password and bool(okta_session)
+
+    gp_kwargs: dict[str, Any] = {
+        "server": args.server,
+        "interface": args.interface,
+        "progress": _show_progress,
+    }
+    if is_real_gp:
+        gp_kwargs["device_token"] = store.read_legacy_app_device_token(token_key)
+        gp_kwargs["device_tokens"] = store.read_all_device_tokens()
+        if okta_session:
+            gp_kwargs["okta_session"] = okta_session
+        if not args.interface:
+            preferred = store.read_gp_interface(args.server)
+            if preferred:
+                gp_kwargs["preferred_interface"] = preferred
+    else:
+        gp_kwargs["device_token"] = store.read_device_token(token_key)
+
+    resolved_username: str | None = None
+    is_default_account = not explicit
+    if defer_creds:
+        from okta_auth.core.idx import Credentials
+
+        async def lazy_credentials() -> Credentials:
+            nonlocal resolved_username, is_default_account
+            username, password, totp_secret, totp_code, from_store = (
+                _resolve_credentials_with_source(args, stored_settings)
+            )
+            resolved_username = username
+            is_default_account = not explicit and from_store
+            return Credentials(username, password, totp_secret, totp_code)
+
+        gp_kwargs["credentials_resolver"] = lazy_credentials
+    else:
+        username, password, totp_secret, totp_code, from_store = _resolve_credentials_with_source(
+            args, stored_settings
+        )
+        resolved_username = username
+        is_default_account = not explicit and from_store
+        gp_kwargs.update(
             username=username,
             password=password,
             totp_secret=totp_secret,
             totp_code=totp_code,
-            device_token=session_store.read_device_token(token_key),
-            progress=_show_progress,
         )
-    except OktaSignInError as error:
+
+    try:
+        result = await gp_fn(**gp_kwargs)
+    except okta_error_cls as error:
+        if error.device_token:
+            # Best-effort: an unwritable store must never mask credentials_rejected (exit 77).
+            try:
+                store.save_device_token(token_key, error.device_token, error.idp_host)
+            except (OSError, TimeoutError):
+                pass
+        if getattr(error, "okta_session_rejected", False) and okta_session:
+            evict_host = error.idp_host or okta_session[0].domain
+            evict_key = evict_host.lower()
+            evict_user = req_user or okta_users.get(evict_key)
+            try:
+                store.delete_okta_session_account(
+                    evict_host,
+                    evict_user,
+                    expected_revision=okta_revisions.get(evict_key),
+                )
+            except (OSError, TimeoutError):
+                pass
         print(f"okta: {error.code}: {error}", file=sys.stderr)
         if error.code == "credentials_rejected":
             return EXIT_CREDENTIALS_REJECTED
@@ -225,9 +481,45 @@ async def _run_globalprotect(args: argparse.Namespace) -> int:
     except ValueError as error:
         print(f"okta: {error}", file=sys.stderr)
         return 1
-    session_store.save_device_token(token_key, result.device_token)
+
+    idp_host = getattr(result, "idp_host", None) or (
+        result.okta_session[0].domain if getattr(result, "okta_session", None) else None
+    )
+    source_idp_host = getattr(result, "source_idp_host", None)
+    session_user = (
+        resolved_username
+        or req_user
+        or (okta_users.get(idp_host.lower()) if idp_host else None)
+        or (okta_users.get(source_idp_host.lower()) if source_idp_host else None)
+        or next(iter(okta_users.values()), None)
+        or result.user
+    )
+    gp_okta_session = getattr(result, "okta_session", None) or []
+    store.save_device_token(token_key, result.device_token, idp_host)
+    store.save_okta_session(
+        gp_okta_session,
+        app_url=token_key,
+        username=session_user,
+        idp_host=idp_host,
+        is_default_account=is_default_account,
+    )
+    if (
+        not gp_okta_session
+        and idp_host
+        and idp_host.lower() in okta_users
+        and session_user is not None
+    ):
+        store.delete_okta_session_account(
+            idp_host,
+            session_user,
+            expected_revision=okta_revisions.get(idp_host.lower()),
+        )
+    if not args.interface and getattr(result, "persist_interface", False):
+        store.save_gp_interface(args.server, result.interface)
 
     # The same keys the TypeScript CLI prints, so wrapper scripts work with either.
+    import json
+
     payload = {
         "server": args.server,
         "interface": result.interface,
@@ -241,7 +533,7 @@ async def _run_globalprotect(args: argparse.Namespace) -> int:
 
 async def _run_check(args: argparse.Namespace) -> int:
     _warn_ignored(args, "timeout_ms")
-    result = await verify_session(url=args.url)
+    result = await _attr("verify_session")(url=args.url)
     return _print_result(
         result,
         use_json=args.json,
@@ -252,9 +544,11 @@ async def _run_check(args: argparse.Namespace) -> int:
 
 
 def _run_list(args: argparse.Namespace) -> int:
-    sessions = session_store.list_sessions()
+    sessions = _attr("session_store").list_sessions()
     payload = {"count": len(sessions), "sessions": sessions}
     if args.json:
+        import json
+
         print(json.dumps(payload, indent=2))
         return 0
 
@@ -273,7 +567,21 @@ def _run_list(args: argparse.Namespace) -> int:
 
 
 def _run_delete(args: argparse.Namespace) -> int:
-    deleted = session_store.delete_session(args.url)
+    try:
+        deleted = _attr("session_store").delete_session(args.url)
+    except OSError as exc:
+        payload = {
+            "deleted": False,
+            "message": f"Failed to delete session: {exc}",
+            "url": args.url,
+        }
+        return _print_result(
+            payload,
+            use_json=args.json,
+            success_key="deleted",
+            success_text=payload["message"],
+            failure_text=payload["message"],
+        )
     payload = {
         "deleted": deleted,
         "message": "Session deleted" if deleted else "No session found for this URL",
@@ -289,7 +597,9 @@ def _run_delete(args: argparse.Namespace) -> int:
 
 
 def _run_cookies(args: argparse.Namespace) -> int:
-    session_path = session_store.get_session_path(args.url)
+    import json
+
+    session_path = _attr("session_store").get_session_path(args.url)
     if not session_path:
         payload = {"error": "No stored session found for this URL", "url": args.url}
         print(json.dumps(payload, indent=2) if args.json else payload["error"], file=sys.stderr)
@@ -321,18 +631,22 @@ def _run_config(args: argparse.Namespace) -> int:
     if args.reset:
         return _reset_config(args)
     if args.json:
+        import json
+
         print(json.dumps({"error": "--json is only supported with --show or --reset"}, indent=2))
         return 1
-    return ConfigWizard(provider=args.provider).run()
+    return _attr("ConfigWizard")(provider=args.provider).run()
 
 
 async def _run_setup() -> int:
-    server = start_setup()
+    import asyncio
+
+    server = _attr("start_setup")()
     print(
         f"okta: setup is open in your browser. If it isn't, visit:\n  {server.url}",
         file=sys.stderr,
     )
-    open_browser(server.url)
+    _attr("open_browser")(server.url)
     try:
         await asyncio.to_thread(server.done.wait)
     finally:
@@ -342,20 +656,29 @@ async def _run_setup() -> int:
 
 
 def _run_export(args: argparse.Namespace) -> int:
-    refusal = export_refusal(args.confirmed, sys.stdout.isatty())
+    refusal = _attr("export_refusal")(args.confirmed, sys.stdout.isatty())
     if refusal:
         print(f"okta: {refusal}", file=sys.stderr)
         return 1
-    stored_settings = load_settings()
-    credentials = resolve_credentials(
+    stored_settings = _attr("load_settings")()
+    stored_cls = _attr("StoredCredentials")
+    has_all_env = bool(
+        os.environ.get("OKTA_USERNAME")
+        and os.environ.get("OKTA_PASSWORD")
+        and os.environ.get("OKTA_TOTP_SECRET")
+    )
+    stored_credentials = (
+        stored_cls()
+        if has_all_env or not _attr("uses_keyring")(stored_settings)
+        else _attr("load_stored_credentials")()
+    )
+    credentials = _attr("resolve_credentials")(
         app_settings=stored_settings,
-        stored_credentials=(
-            load_stored_credentials() if uses_keyring(stored_settings) else StoredCredentials()
-        ),
+        stored_credentials=stored_credentials,
         progress=_show_progress,
         read_totp_secret=True,
     )
-    output = export_json(credentials)
+    output = _attr("export_json")(credentials)
     if output is None:
         print("okta: no username or password to export. Run `okta setup` first.", file=sys.stderr)
         return 1
@@ -363,13 +686,21 @@ def _run_export(args: argparse.Namespace) -> int:
     return 0
 
 
-def _resolve_credentials(
+def _resolve_credentials_with_source(
     args: argparse.Namespace, stored_settings: AppSettings
-) -> tuple[str, str, str | None, Callable[[], Awaitable[str]] | None]:
-    stored_credentials = (
-        load_stored_credentials() if uses_keyring(stored_settings) else StoredCredentials()
+) -> tuple[str, str, str | None, Callable[[], Awaitable[str]] | None, bool]:
+    has_all_direct = bool(
+        (args.username or os.environ.get("OKTA_USERNAME"))
+        and (args.password or os.environ.get("OKTA_PASSWORD"))
+        and (args.totp_secret or os.environ.get("OKTA_TOTP_SECRET"))
     )
-    credentials = resolve_credentials(
+    stored_cls = _attr("StoredCredentials")
+    stored_credentials = (
+        stored_cls()
+        if has_all_direct or not _attr("uses_keyring")(stored_settings)
+        else _attr("load_stored_credentials")()
+    )
+    credentials = _attr("resolve_credentials")(
         explicit_username=args.username,
         explicit_password=args.password,
         explicit_totp_secret=args.totp_secret,
@@ -377,12 +708,22 @@ def _resolve_credentials(
         stored_credentials=stored_credentials,
         progress=_show_progress,
     )
+    from_store = bool(credentials.username)
     username = _require_value(credentials.username, "Username", secret=False)
     password = _require_value(credentials.password, "Password", secret=True)
     totp_code = credentials.totp_code(_show_progress)
     # With a TOTP field in 1Password there's nothing to ask for.
     totp_secret = (
         None if totp_code else _prompt_optional_value(credentials.totp_secret, "TOTP secret")
+    )
+    return username, password, totp_secret, totp_code, from_store
+
+
+def _resolve_credentials(
+    args: argparse.Namespace, stored_settings: AppSettings
+) -> tuple[str, str, str | None, Callable[[], Awaitable[str]] | None]:
+    username, password, totp_secret, totp_code, _ = _resolve_credentials_with_source(
+        args, stored_settings
     )
     return username, password, totp_secret, totp_code
 
@@ -411,6 +752,8 @@ def _require_value(value: str | None, label: str, *, secret: bool) -> str:
 
     while True:
         if secret:
+            from getpass import getpass
+
             entered = getpass(f"{label}: ")
         else:
             print(f"{label}: ", end="", file=sys.stderr, flush=True)
@@ -436,13 +779,14 @@ def _prompt_optional_value(
 
 def _format_login_message(result: dict[str, Any]) -> str:
     # An Okta app link's session is saved under the site it landed on.
+    store = _attr("session_store")
     domain_key = result.get("domain_key")
-    session_path = session_store.get_session_path(f"https://{domain_key}/") if domain_key else None
+    session_path = store.get_session_path(f"https://{domain_key}/") if domain_key else None
     message = result["message"]
     if session_path:
         return (
             f"{message}\n"
-            f"Sensitive session data is stored locally under: {session_store.SESSIONS_DIR}\n"
+            f"Sensitive session data is stored locally under: {store.SESSIONS_DIR}\n"
             f"Session file: {session_path}"
         )
     return message
@@ -453,8 +797,8 @@ def _format_check_message(result: dict[str, Any]) -> str:
 
 
 def _show_config_status(*, use_json: bool) -> int:
-    credential_status = get_store_status()
-    settings_status = describe_settings()
+    credential_status = _attr("get_store_status")()
+    settings_status = _attr("describe_settings")()
     payload = {
         "credential_provider": settings_status["credential_provider"],
         "keyring_available": credential_status["available"],
@@ -472,6 +816,8 @@ def _show_config_status(*, use_json: bool) -> int:
     }
 
     if use_json:
+        import json
+
         print(json.dumps(payload, indent=2))
         return 0
 
@@ -494,8 +840,8 @@ def _show_config_status(*, use_json: bool) -> int:
 
 
 def _reset_config(args: argparse.Namespace) -> int:
-    current_settings = load_settings()
-    keyring_status = get_store_status()
+    current_settings = _attr("load_settings")()
+    keyring_status = _attr("get_store_status")()
     if not args.yes:
         if not sys.stdin.isatty():
             print("--reset requires --yes in non-interactive mode.", file=sys.stderr)
@@ -505,28 +851,49 @@ def _reset_config(args: argparse.Namespace) -> int:
         if confirmed not in {"y", "yes"}:
             message = "Reset cancelled."
             if args.json:
+                import json
+
                 print(json.dumps({"deleted": False, "message": message}, indent=2))
             else:
                 print(message)
             return 1
 
     keyring_error = None
-    should_clear_keyring = uses_keyring(current_settings) or bool(keyring_status["available"])
+    should_clear_keyring = _attr("uses_keyring")(current_settings) or bool(
+        keyring_status["available"]
+    )
     if should_clear_keyring:
+        cred_error_cls = _attr("CredentialStoreError")
         try:
-            clear_credentials()
-        except CredentialStoreError as exc:
+            _attr("clear_credentials")()
+        except cred_error_cls as exc:
             keyring_error = str(exc)
 
-    clear_op_env_file(current_settings)
-    clear_settings()
-    deleted = keyring_error is None
+    _attr("clear_op_env_file")(current_settings)
+    _attr("clear_settings")()
+    okta_session_error = None
+    try:
+        _attr("session_store").clear_okta_sessions()
+    except OSError as exc:
+        okta_session_error = str(exc)
+    deleted = keyring_error is None and okta_session_error is None
     if deleted:
         message = "Stored credentials and local settings deleted."
-    else:
+    elif keyring_error and okta_session_error:
+        message = (
+            f"Local settings were deleted, but OS keyring cleanup failed ({keyring_error}) "
+            f"and Okta session cleanup failed ({okta_session_error})"
+        )
+    elif keyring_error:
         message = f"Local settings were deleted, but OS keyring cleanup failed: {keyring_error}"
+    else:
+        message = (
+            f"Local settings were deleted, but Okta session cleanup failed: {okta_session_error}"
+        )
     payload = {"deleted": deleted, "message": message}
     if args.json:
+        import json
+
         print(json.dumps(payload, indent=2))
     else:
         stream = sys.stdout if deleted else sys.stderr
@@ -544,6 +911,8 @@ def _print_result(
 ) -> int:
     success = bool(payload.get(success_key))
     if use_json:
+        import json
+
         print(json.dumps(payload, indent=2))
     else:
         stream = sys.stdout if success else sys.stderr

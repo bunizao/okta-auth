@@ -87,9 +87,15 @@ def test_asks_1password_for_the_current_code(monkeypatch) -> None:
 
 
 def test_computes_the_code_itself_when_the_field_holds_a_plain_secret(monkeypatch) -> None:
-    install_fake_op(monkeypatch, {REFS["OKTA_TOTP_SECRET"]: SECRET})
+    calls = install_fake_op(monkeypatch, {REFS["OKTA_TOTP_SECRET"]: SECRET})
 
     assert onepassword.read_totp_code(REFS["OKTA_TOTP_SECRET"], lambda: NOW) == totp(SECRET, NOW)
+    assert [call[0] for call in calls] == ["read", "inject"]
+
+    # Second call skips the doomed `op read ?attribute=otp` subprocess.
+    calls.clear()
+    assert onepassword.read_totp_code(REFS["OKTA_TOTP_SECRET"], lambda: NOW) == totp(SECRET, NOW)
+    assert [call[0] for call in calls] == ["inject"]
 
 
 def test_doesn_t_try_again_when_op_is_missing(monkeypatch) -> None:
@@ -97,6 +103,31 @@ def test_doesn_t_try_again_when_op_is_missing(monkeypatch) -> None:
 
     with pytest.raises(OpError, match="not installed"):
         onepassword.read_totp_code(REFS["OKTA_TOTP_SECRET"], lambda: NOW)
+
+
+def test_never_caches_secret_mode_when_fallback_returns_otpauth_uri() -> None:
+    calls: list[list[str]] = []
+    fail_first_read = True
+
+    def run(args: list[str], stdin: str | None) -> str:
+        nonlocal fail_first_read
+        calls.append(args)
+        if args[0] == "read":
+            if fail_first_read:
+                fail_first_read = False
+                raise OpError("op read exited with status 1", 1)
+            return "654321"
+        return f"otpauth://totp/Okta?secret={SECRET}\n"
+
+    assert onepassword.read_totp_code(REFS["OKTA_TOTP_SECRET"], lambda: NOW, run) == totp(
+        SECRET, NOW
+    )
+    assert [c[0] for c in calls] == ["read", "inject"]
+
+    # Next call must STILL try `?attribute=otp` first rather than downgrading to inject.
+    calls.clear()
+    assert onepassword.read_totp_code(REFS["OKTA_TOTP_SECRET"], lambda: NOW, run) == "654321"
+    assert [c[0] for c in calls] == ["read"]
 
 
 def test_refers_to_an_item_s_fields_by_id_and_keeps_none_of_their_values() -> None:

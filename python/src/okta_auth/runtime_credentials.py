@@ -65,35 +65,38 @@ def resolve_credentials(
     with `read_totp_secret` (for `export`); otherwise sign-in asks 1Password for
     codes through `totp_code`."""
     current_settings = app_settings or load_settings()
-    current_credentials = stored_credentials
-    if current_credentials is None:
-        current_credentials = (
-            load_stored_credentials() if uses_keyring(current_settings) else StoredCredentials()
-        )
     op_reference_values = _load_op_reference_values(current_settings)
 
     def pick(*candidates: str | None) -> str | None:
         return next((candidate for candidate in candidates if candidate), None)
 
+    direct_username = pick(
+        explicit_username,
+        os.environ.get("OKTA_USERNAME"),
+        op_reference_values.get("OKTA_USERNAME"),
+    )
+    direct_password = pick(
+        explicit_password,
+        os.environ.get("OKTA_PASSWORD"),
+        op_reference_values.get("OKTA_PASSWORD"),
+    )
+    direct_totp = pick(
+        explicit_totp_secret,
+        os.environ.get("OKTA_TOTP_SECRET"),
+        op_reference_values.get("OKTA_TOTP_SECRET"),
+    )
+
+    current_credentials = stored_credentials
+    if current_credentials is None:
+        needs_keyring = uses_keyring(current_settings) and not (
+            direct_username and direct_password and direct_totp
+        )
+        current_credentials = load_stored_credentials() if needs_keyring else StoredCredentials()
+
     values: dict[str, str | None] = {
-        "username": pick(
-            explicit_username,
-            os.environ.get("OKTA_USERNAME"),
-            op_reference_values.get("OKTA_USERNAME"),
-            current_credentials.username,
-        ),
-        "password": pick(
-            explicit_password,
-            os.environ.get("OKTA_PASSWORD"),
-            op_reference_values.get("OKTA_PASSWORD"),
-            current_credentials.password,
-        ),
-        "TOTP secret": pick(
-            explicit_totp_secret,
-            os.environ.get("OKTA_TOTP_SECRET"),
-            op_reference_values.get("OKTA_TOTP_SECRET"),
-            current_credentials.totp_secret,
-        ),
+        "username": direct_username or current_credentials.username,
+        "password": direct_password or current_credentials.password,
+        "TOTP secret": direct_totp or current_credentials.totp_secret,
     }
     to_read = [
         label

@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-
-import keyring
-from keyring.errors import KeyringError, NoKeyringError, PasswordDeleteError
+from typing import Any
 
 SERVICE_NAME = "okta-auth"
 _PROBE_ACCOUNT = "__probe__"
 _USERNAME_ACCOUNT = "username"
 _PASSWORD_ACCOUNT = "password"
 _TOTP_ACCOUNT = "totp_secret"
+
+
+def _load_keyring() -> tuple[Any, type[Exception], type[Exception], type[Exception]]:
+    import keyring
+    from keyring.errors import KeyringError, NoKeyringError, PasswordDeleteError
+
+    return keyring, KeyringError, NoKeyringError, PasswordDeleteError
 
 
 class CredentialStoreError(RuntimeError):
@@ -27,6 +32,7 @@ class StoredCredentials:
 
 def get_store_status() -> dict[str, object]:
     """Return availability and non-sensitive keyring metadata."""
+    keyring, KeyringError, NoKeyringError, _ = _load_keyring()
     try:
         keyring.get_password(SERVICE_NAME, _PROBE_ACCOUNT)
     except (NoKeyringError, KeyringError) as exc:
@@ -49,6 +55,7 @@ def get_store_status() -> dict[str, object]:
 
 def load_credentials() -> StoredCredentials:
     """Load credentials from the OS keyring when available."""
+    keyring, KeyringError, NoKeyringError, _ = _load_keyring()
     try:
         return StoredCredentials(
             username=keyring.get_password(SERVICE_NAME, _USERNAME_ACCOUNT),
@@ -62,6 +69,7 @@ def load_credentials() -> StoredCredentials:
 def save_credentials(username: str, password: str, totp_secret: str | None) -> None:
     """Persist credentials in the OS keyring."""
     _require_store()
+    keyring, KeyringError, _, _ = _load_keyring()
     try:
         keyring.set_password(SERVICE_NAME, _USERNAME_ACCOUNT, username)
         keyring.set_password(SERVICE_NAME, _PASSWORD_ACCOUNT, password)
@@ -76,6 +84,7 @@ def save_credentials(username: str, password: str, totp_secret: str | None) -> N
 def clear_credentials() -> None:
     """Delete all stored credentials from the OS keyring."""
     _require_store()
+    _, KeyringError, _, _ = _load_keyring()
     try:
         _delete_password(_USERNAME_ACCOUNT)
         _delete_password(_PASSWORD_ACCOUNT)
@@ -97,6 +106,7 @@ def _require_store() -> None:
 
 
 def _delete_password(account: str) -> None:
+    keyring, _, _, PasswordDeleteError = _load_keyring()
     try:
         keyring.delete_password(SERVICE_NAME, account)
     except PasswordDeleteError:

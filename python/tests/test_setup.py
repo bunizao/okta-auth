@@ -209,3 +209,33 @@ TS_SETUP_PAGE = Path(__file__).resolve().parents[2] / "typescript" / "src" / "cl
 def test_serves_the_same_setup_page_as_the_typescript_cli() -> None:
     page = (resources.files("okta_auth") / "setup.html").read_bytes()
     assert page == TS_SETUP_PAGE.read_bytes()
+
+
+def test_setup_test_sign_in_bypasses_cached_okta_session_and_rejects_bad_password(
+    start, monkeypatch
+) -> None:
+    import time
+
+    from fake_sso import OKTA, TARGET, TOTP_SECRET, USERNAME, FakeOptions, fake_sso
+    from okta_auth.auth import session_store
+    from okta_auth.core import Cookie
+
+    fake = fake_sso(FakeOptions(now=time.time))
+    session_store.save_okta_session(
+        [Cookie("sid", "okta-session", OKTA)],
+        app_url=TARGET,
+        username=USERNAME,
+        idp_host=OKTA,
+        is_default_account=True,
+    )
+    monkeypatch.setenv("OKTA_USERNAME", USERNAME)
+    monkeypatch.setenv("OKTA_PASSWORD", "wrong-password")
+    monkeypatch.setenv("OKTA_TOTP_SECRET", TOTP_SECRET)
+
+    server = start(transport=fake.transport)
+    response = post(server, "api/test", {"url": TARGET})
+    events = [json.loads(line) for line in response.text.strip().splitlines()]
+    assert events[-1]["ok"] is False
+    assert events[-1]["code"] == "credentials_rejected"
+    assert any(r.url.path == "/idp/idx/identify" for r in fake.requests)
+    assert all("sid" not in r.cookies for r in fake.requests)

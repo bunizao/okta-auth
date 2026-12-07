@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-import httpx
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import httpx
 
 # Codes, as in the TypeScript reference:
 #   credentials_rejected  Okta refused the username or password. Never retry
@@ -27,6 +30,12 @@ class OktaSignInError(Exception):
         # Okta's DT cookie when the failed sign-in got that far, so the next attempt
         # still looks like the same device. str() and repr() leave it out.
         self.device_token: str | None = None
+        # The Okta IdP host reached before failure, for keying device tokens.
+        self.idp_host: str | None = None
+        # True when Okta definitively rejected a seeded `okta_session` before IDX
+        # credentials were submitted (e.g. HTTP 401/403), signaling callers to
+        # evict that cached IdP session so the next attempt can recover cleanly.
+        self.okta_session_rejected: bool = False
 
 
 def where(url: httpx.URL) -> str:

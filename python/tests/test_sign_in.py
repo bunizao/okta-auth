@@ -518,3 +518,218 @@ def test_reports_each_step_by_host_without_secrets() -> None:
     ]
     for secret in [USERNAME, PASSWORD, TOTP_SECRET, STATE_TOKEN, "?"]:
         assert not any(secret in step for step in steps)
+
+
+def test_always_verifies_original_target_after_acs_and_rejects_callback_scoped_cookie() -> None:
+    my_url = f"https://{SP}/my/"
+    fake, run = setup()
+    result = run(url=my_url)
+    assert result.idp_host == OKTA
+    # Initial GET + ACS landing redirect + explicit post-ACS verification GET on target.
+    assert len([r for r in fake.requests if str(r.url) == my_url]) == 3
+
+    # Callback returning 200 with a callback-scoped cookie that fails on target must be rejected.
+    cb_url = f"https://{SP}/app/callback"
+    fake2, run2 = setup()
+
+    def callback_scoped(request: RecordedRequest) -> httpx.Response | None:
+        if (
+            request.method == "POST"
+            and request.url.host == SP
+            and "saml2-acs.php" in request.url.path
+        ):
+            return httpx.Response(302, headers={"location": cb_url})
+        if request.method == "GET" and str(request.url) == cb_url:
+            return httpx.Response(
+                200,
+                text="<html><body>Callback OK</body></html>",
+                headers={"set-cookie": "cb_only=1; Path=/app/callback; Secure; HttpOnly"},
+            )
+        if request.method == "GET" and str(request.url) == my_url:
+            if request.cookies.get("MoodleSession") == "authed":
+                return httpx.Response(200, text="<html><body>Dashboard</body></html>")
+            return httpx.Response(
+                302,
+                headers={
+                    "location": f"https://{OKTA}/app/example_moodle/exk1/sso/saml?SAMLRequest=abc"
+                },
+            )
+        return None
+
+    fake2.set_override(callback_scoped)
+    assert rejection(lambda: run2(url=my_url)).code == "handoff_failed"
+
+
+def test_client_rejects_unisolated_httpx_async_client_and_enforces_manual_redirects() -> None:
+    import time
+
+    from okta_auth.core.client import Client, make_http_client
+
+    async def run_checks() -> None:
+        # Arbitrary httpx.AsyncClient (which has its own cookie jar / redirect settings) is rejected.
+        async with httpx.AsyncClient(follow_redirects=True) as raw_client:
+            with pytest.raises(ValueError, match="make_http_client"):
+                Client(None, time.time, http_client=raw_client)
+
+        # Even if a make_http_client() instance has follow_redirects flipped to True,
+        # Client.send() explicitly passes follow_redirects=False so every hop stays controlled.
+        seen_urls: list[str] = []
+
+        def redirect_handler(request: httpx.Request) -> httpx.Response:
+            seen_urls.append(str(request.url))
+            if request.url.path == "/start":
+                return httpx.Response(
+                    302,
+                    headers={
+                        "location": "https://other.example.edu/next",
+                        "set-cookie": "hop=1; Path=/; Secure",
+                    },
+                )
+            return httpx.Response(200, text="ok")
+
+        async with make_http_client(httpx.MockTransport(redirect_handler)) as isolated:
+            isolated.follow_redirects = True
+            async with Client(None, time.time, http_client=isolated) as client:
+                response = await client.send(httpx.URL("https://start.example.edu/start"))
+                assert response.status_code == 302
+                assert seen_urls == ["https://start.example.edu/start"]
+                # httpx's own cookie jar remains completely empty.
+                assert len(isolated.cookies) == 0
+
+    asyncio.run(run_checks())
+
+
+def test_core_reexports_sign_in_and_totp_functions_even_after_submodule_imports() -> None:
+    import importlib
+
+    import okta_auth.core as core_pkg
+
+    importlib.import_module("okta_auth.core.sign_in")
+    importlib.import_module("okta_auth.core.totp")
+
+    from okta_auth.core import sign_in as exported_sign_in
+    from okta_auth.core import totp as exported_totp
+
+    assert callable(exported_sign_in)
+    assert callable(exported_totp)
+    assert core_pkg.sign_in is exported_sign_in
+    assert core_pkg.totp is exported_totp
+
+
+def test_does_not_skip_post_acs_verification_when_only_pre_auth_cookies_exist() -> None:
+    my_url = f"https://{SP}/my/"
+    fake, run = setup()
+
+    def override(request: RecordedRequest) -> httpx.Response | None:
+        if (
+            request.method == "POST"
+            and request.url.host == SP
+            and "saml2-acs.php" in request.url.path
+        ):
+            # Redirects back to /my/ WITHOUT setting a new authenticated cookie.
+            return httpx.Response(302, headers={"location": my_url})
+        if (
+            request.method == "GET"
+            and str(request.url) == my_url
+            and any(r.method == "POST" and r.url.host == SP for r in fake.requests)
+        ):
+            gets = len([r for r in fake.requests if r.method == "GET" and str(r.url) == my_url])
+            if gets == 2:
+                return httpx.Response(200, text="<p>Completing sign-in...</p>")
+        return None
+
+    fake.set_override(override)
+    assert rejection(lambda: run(url=my_url)).code == "handoff_failed"
+
+
+def test_does_not_skip_post_acs_verification_on_interstitial_path_even_with_new_cookie() -> None:
+    my_url = f"https://{SP}/my/"
+    fake, run = setup()
+    fake.set_override(
+        lambda request: (
+            httpx.Response(
+                200,
+                text="<p>Continue</p>",
+                headers={"set-cookie": "interstitial=1; Path=/; Secure; HttpOnly"},
+            )
+            if request.method == "POST"
+            and request.url.host == SP
+            and "saml2-acs.php" in request.url.path
+            else None
+        )
+    )
+    assert rejection(lambda: run(url=my_url)).code == "handoff_failed"
+
+
+def test_does_not_mistake_cdn_redirect_bounce_for_signed_in_okta_bounce() -> None:
+    fake, run = setup()
+    bounced = False
+
+    def override(request: RecordedRequest) -> httpx.Response | None:
+        nonlocal bounced
+        if request.url.host == SP and not bounced:
+            bounced = True
+            return httpx.Response(302, headers={"location": "https://cdn.example.edu/bounce"})
+        if request.url.host == "cdn.example.edu":
+            return httpx.Response(302, headers={"location": TARGET})
+        if request.url.host == SP and bounced:
+            return httpx.Response(
+                200,
+                text="<p>Public page</p>",
+                headers={"set-cookie": "anon=1; Path=/; Secure; HttpOnly"},
+            )
+        return None
+
+    fake.set_override(override)
+    error = rejection(run)
+    assert error.code == "unexpected_step"
+    assert not any(r.url.host == OKTA for r in fake.requests)
+
+
+def test_defers_lazy_credentials_resolution_when_okta_already_has_a_session() -> None:
+    from okta_auth.core.idx import Credentials
+
+    resolved = 0
+
+    async def load_creds() -> Credentials:
+        nonlocal resolved
+        resolved += 1
+        return Credentials(USERNAME, PASSWORD, TOTP_SECRET)
+
+    _, run = setup({"okta_session": True})
+    result = run(username="", password="", totp_secret=None, credentials_resolver=load_creds)
+    assert resolved == 0
+    assert next(c.value for c in result.cookies if c.name == "MoodleSession") == "authed"
+
+
+def test_calls_lazy_credentials_resolution_when_okta_requires_idx_authentication() -> None:
+    from okta_auth.core.idx import Credentials
+
+    resolved = 0
+
+    async def load_creds() -> Credentials:
+        nonlocal resolved
+        resolved += 1
+        return Credentials(USERNAME, PASSWORD, TOTP_SECRET)
+
+    _, run = setup()
+    result = run(username="", password="", totp_secret=None, credentials_resolver=load_creds)
+    assert resolved == 1
+    assert next(c.value for c in result.cookies if c.name == "MoodleSession") == "authed"
+
+
+def test_follow_handles_empty_location_header_on_302_without_response_not_read() -> None:
+    import time
+
+    from okta_auth.core.client import Client
+
+    def empty_location(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"location": ""}, text="empty location body")
+
+    async def run_follow():
+        async with Client(httpx.MockTransport(empty_location), time.time) as client:
+            return await client.follow(httpx.URL("https://sp.example.edu/start"))
+
+    page = asyncio.run(run_follow())
+    assert page.status == 302
+    assert page.body == "empty location body"

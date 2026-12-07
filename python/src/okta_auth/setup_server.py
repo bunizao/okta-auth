@@ -22,7 +22,8 @@ from urllib.parse import urlsplit
 import httpx
 
 from okta_auth import credential_store, onepassword, settings
-from okta_auth.auth.login import perform_login
+from okta_auth.auth import session_store
+from okta_auth.auth.login import okta_session_read_options, perform_login
 from okta_auth.credential_store import CredentialStoreError, StoredCredentials
 from okta_auth.onepassword import OpError
 from okta_auth.runtime_credentials import resolve_credentials
@@ -97,6 +98,7 @@ def start_setup(
             raise InputError("choose a 1Password item")
         refs = onepassword.item_refs(item_id, vault)
         env_file = settings.save_op_refs(refs.username, refs.password, refs.totp)
+        session_store.clear_okta_sessions()
         return {"file": str(env_file), "totp": refs.totp is not None}
 
     def keychain(body: dict[str, Any], _: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
@@ -107,6 +109,7 @@ def start_setup(
         totp_secret = "".join(totp.split()).upper() if totp else None
         credential_store.save_credentials(username, password, totp_secret)
         settings.save_provider("keyring")
+        session_store.clear_okta_sessions()
         return {"totp": totp_secret is not None}
 
     def test(body: dict[str, Any], send: Callable[[dict[str, Any]], None]) -> None:
@@ -253,6 +256,7 @@ async def _test_sign_in(
     )
     if not credentials.username or not credentials.password:
         raise InputError("no username or password saved yet")
+    _, explicit = okta_session_read_options()
     result = await perform_login(
         url,
         credentials.username,
@@ -261,6 +265,9 @@ async def _test_sign_in(
         totp_code=credentials.totp_code(progress),
         transport=transport,
         progress=progress,
+        is_default_account=not explicit,
+        # Always verify submitted credentials fresh against Okta during setup test.
+        use_okta_session=False,
     )
     if result["success"]:
         send({"ok": True, "host": result["domain_key"], "cookies": result["cookie_count"]})
