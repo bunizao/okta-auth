@@ -207,10 +207,11 @@ async def perform_login(
             "handoff_failed",
         )
     domain_key = session_store.save_session(save_url, result.cookies)
+    display_domain = domain_key.rsplit("@", 1)[-1]
     return {
         "success": True,
         "domain_key": domain_key,
-        "message": f"Session saved for {domain_key}",
+        "message": f"Session saved for {display_domain}",
         "url": url,
         "cookie_count": len(result.cookies),
     }
@@ -227,7 +228,8 @@ async def verify_session(
     The stored cookies must reach a successful page on the same host, without a
     login form, the same check sign_in finishes with. Returns {valid, domain_key, message, url}.
     """
-    if not session_store.get_session_path(url):
+    lookup_url = session_store.normalize_lookup_url(url)
+    if not session_store.get_session_path(lookup_url):
         return {
             "valid": False,
             "domain_key": None,
@@ -235,10 +237,10 @@ async def verify_session(
             "url": url,
         }
 
-    domain_key = session_store._domain_key(url)
+    domain_key = session_store._domain_key(lookup_url)
     try:
-        target = httpx.URL(url)
-        cookies = session_store.load_cookies(url)
+        target = httpx.URL(lookup_url)
+        cookies = session_store.load_cookies(lookup_url)
         if not cookies:
             return {
                 "valid": False,
@@ -279,7 +281,8 @@ async def verify_or_probe_session(
     - If the SP bounces us to Okta, stale disk cookies are cleared from the jar
       (preserving fresh SP transaction cookies) before handing Client + Page to
       perform_login without re-fetching target."""
-    if not session_store.get_session_path(url):
+    lookup_url = session_store.normalize_lookup_url(url)
+    if not session_store.get_session_path(lookup_url):
         return (
             {
                 "valid": False,
@@ -291,10 +294,10 @@ async def verify_or_probe_session(
             None,
         )
 
-    domain_key = session_store._domain_key(url)
+    domain_key = session_store._domain_key(lookup_url)
     try:
-        target = httpx.URL(url)
-        cookies, before_stat = session_store.load_cookies_with_stat(url)
+        target = httpx.URL(lookup_url)
+        cookies, before_stat = session_store.load_cookies_with_stat(lookup_url)
         if not cookies:
             return (
                 {
@@ -309,7 +312,7 @@ async def verify_or_probe_session(
         req_user, explicit = okta_session_read_options()
         pre_probe_revisions = session_store.snapshot_all_okta_session_revisions()
         okta_session, okta_users, okta_revisions = session_store.read_okta_session_state(
-            url,
+            lookup_url,
             username=req_user,
             explicit_credentials=explicit,
         )

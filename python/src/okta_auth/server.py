@@ -17,8 +17,8 @@ import weakref
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, Optional
-from urllib.parse import urlparse
+from typing import TYPE_CHECKING, Any, Literal, Optional
+from urllib.parse import urlsplit, urlunsplit
 
 from okta_auth.auth import session_store
 
@@ -60,7 +60,7 @@ _VERIFIED_SESSION_CACHE: OrderedDict[
 
 
 def _session_file_key(url: str) -> _SessionFileKey | None:
-    session_path = session_store.get_session_path(url)
+    session_path = session_store.get_session_path(session_store.normalize_lookup_url(url))
     if not session_path:
         return None
     try:
@@ -80,14 +80,18 @@ def _earliest_live_cookie_expiry(url: str, session_path: str) -> tuple[bool, flo
     if not isinstance(data, dict):
         return False, None
 
-    parsed = urlparse(url)
+    lookup_url = session_store.normalize_lookup_url(url)
+    parsed = urlsplit(lookup_url)
+    scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").lower()
-    req_path = parsed.path or "/"
+    req_path = session_store.encoded_request_path(lookup_url)
     now = time.time()
     has_live = False
     earliest: float | None = None
     for item in data.get("cookies") or []:
         if not isinstance(item, dict):
+            continue
+        if item.get("secure") is True and scheme != "https":
             continue
         if str(item.get("domain", "")).lstrip(".").lower() != host:
             continue
@@ -99,7 +103,11 @@ def _earliest_live_cookie_expiry(url: str, session_path: str) -> tuple[bool, flo
         if not path_matches:
             continue
         raw_exp = item.get("expires")
-        exp = float(raw_exp) if isinstance(raw_exp, (int, float)) and raw_exp > 0 else None
+        exp = (
+            float(raw_exp)
+            if not isinstance(raw_exp, bool) and isinstance(raw_exp, (int, float)) and raw_exp > 0
+            else None
+        )
         if exp is not None and exp <= now:
             continue
         has_live = True
@@ -153,7 +161,7 @@ def _invalidate_verified_cache(url: str | None = None) -> None:
     if url is None:
         _VERIFIED_SESSION_CACHE.clear()
         return
-    domain_key = session_store._domain_key(url)
+    domain_key = session_store._domain_key(session_store.normalize_lookup_url(url))
     target_path = str(session_store._session_path(domain_key))
     for key in [k for k in _VERIFIED_SESSION_CACHE if k[0] == url or k[1] == target_path]:
         _VERIFIED_SESSION_CACHE.pop(key, None)
@@ -218,21 +226,28 @@ class _MissingCredentialsError(Exception):
         self.payload = payload
 
 
-def _missing_credentials_payload(url: str, app_settings: AppSettings) -> dict[str, Any]:
+def _missing_credentials_payload(
+    url: str,
+    app_settings: AppSettings,
+    provider_error: str | None = None,
+) -> dict[str, Any]:
     provider_hint = "run `okta config`."
     if app_settings.credential_provider == "op" and app_settings.op_env_file:
         provider_hint = (
             "run `op run --env-file="
             f"{app_settings.op_env_file} -- uvx --from okta-auth-cli okta-auth`."
         )
+    message = (
+        "username and password are required. Pass them as arguments, set "
+        f"OKTA_USERNAME / OKTA_PASSWORD, or {provider_hint}"
+    )
+    if provider_error:
+        message = f"{provider_error}. {message}"
     return {
         "success": False,
         "domain_key": None,
-        "message": (
-            "username and password are required. Pass them as arguments, set "
-            f"OKTA_USERNAME / OKTA_PASSWORD, or {provider_hint}"
-        ),
-        "url": url,
+        "message": message,
+        "url": _strip_query_string(url),
     }
 
 
@@ -262,6 +277,128 @@ def _resolve_server_credentials(
     )
 
 
+def _sanitize_payload(payload: dict[str, Any], *, raw_url: str | None = None) -> dict[str, Any]:
+    updated: dict[str, Any] | None = None
+    payload_url = payload.get("url")
+    source_url = (
+        raw_url if raw_url is not None else (payload_url if isinstance(payload_url, str) else None)
+    )
+    raw_domain_key = payload.get("domain_key")
+    source_domain_key = raw_domain_key if isinstance(raw_domain_key, str) else None
+    if isinstance(payload_url, str):
+        safe_url = _strip_query_string(payload_url)
+        if safe_url != payload_url:
+            updated = {**payload, "url": safe_url}
+    if source_domain_key is not None and "@" in source_domain_key:
+        safe_domain_key = source_domain_key.rsplit("@", 1)[1]
+        updated = {**(updated or payload), "domain_key": safe_domain_key}
+    for text_key in ("message", "error"):
+        raw_text = payload.get(text_key)
+        if isinstance(raw_text, str):
+            safe_text = session_store.redact_userinfo_in_text(
+                raw_text, source_url, source_domain_key
+            )
+            if safe_text != raw_text:
+                updated = {**(updated or payload), text_key: safe_text}
+    return updated if updated is not None else payload
+
+
+def _dumps(data: Any) -> str:
+    if isinstance(data, dict):
+        data = _sanitize_payload(data)
+    return json.dumps(data, separators=(",", ":"))
+
+
+def _strip_query_string(url: str) -> str:
+    if not url:
+        return url
+    parsed = urlsplit(session_store.normalize_lookup_url(url))
+    netloc = parsed.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[1]
+    return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+
+
+def _trim_session_meta(session: dict[str, Any]) -> dict[str, Any]:
+    item: dict[str, Any] = {}
+    for key, value in session.items():
+        if key == "saved_at":
+            continue
+        if key == "session_file_exists" and value is True:
+            continue
+        if key == "url" and isinstance(value, str):
+            value = _strip_query_string(value)
+        elif key == "domain_key" and isinstance(value, str) and "@" in value:
+            value = value.rsplit("@", 1)[1]
+        item[key] = value
+    return item
+
+
+def _compact_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Strip redundant Pydantic `title` keys and compact nullable `anyOf` while
+    preserving JSON Schema nullability for optional parameters."""
+    out: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key == "title":
+            continue
+        if key == "properties" and isinstance(value, dict):
+            out[key] = {
+                prop_name: _compact_schema(prop_schema)
+                if isinstance(prop_schema, dict)
+                else prop_schema
+                for prop_name, prop_schema in value.items()
+            }
+        elif isinstance(value, dict):
+            out[key] = _compact_schema(value)
+        elif isinstance(value, list):
+            out[key] = [_compact_schema(item) if isinstance(item, dict) else item for item in value]
+        else:
+            out[key] = value
+
+    any_of = out.get("anyOf")
+    if isinstance(any_of, list) and len(any_of) == 2:
+        non_null = [item for item in any_of if item != {"type": "null"}]
+        if (
+            len(non_null) == 1
+            and isinstance(non_null[0], dict)
+            and set(non_null[0].keys()) == {"type"}
+            and isinstance(non_null[0]["type"], str)
+        ):
+            out.pop("anyOf")
+            out["type"] = [non_null[0]["type"], "null"]
+    return out
+
+
+def _cookie_header_for_url(url: str, cookies: list[dict[str, Any]]) -> tuple[int, str]:
+    lookup_url = session_store.normalize_lookup_url(url)
+    parsed = urlsplit(lookup_url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    req_path = session_store.encoded_request_path(lookup_url)
+    if not host:
+        return 0, ""
+    # Exact-host matching only (consistent with okta_auth's host-scoped cookie policy),
+    # deduplicated by (name, path) and ordered longest path first.
+    by_key: dict[tuple[str, str], tuple[str, str, str]] = {}
+    for c in cookies:
+        name = c.get("name")
+        value = c.get("value")
+        if not isinstance(name, str) or not name or not isinstance(value, str):
+            continue
+        if c.get("secure") is True and scheme != "https":
+            continue
+        domain = str(c.get("domain") or "").lstrip(".").lower()
+        if not domain or domain != host:
+            continue
+        path = str(c.get("path") or "/")
+        if req_path == path or (
+            req_path.startswith(path) and (path.endswith("/") or req_path[len(path)] == "/")
+        ):
+            by_key[(name, path)] = (name, value, path)
+    matched = sorted(by_key.values(), key=lambda entry: len(entry[2]), reverse=True)
+    return len(matched), "; ".join(f"{name}={value}" for name, value, _ in matched)
+
+
 # ── Tools ─────────────────────────────────────────────────────────────────────
 
 
@@ -271,32 +408,7 @@ async def okta_login(
     password: Optional[str] = None,
     totp_secret: Optional[str] = None,
 ) -> str:
-    """Authenticate to a website via Okta SSO and persist the session.
-
-    Signs in over plain HTTP (no browser): follows the URL to Okta, answers Okta
-    Identity Engine with the password and a TOTP code if configured, posts the SAML
-    response back, and saves the site's cookies. Sessions are stored per-domain in
-    ~/.okta-auth/sessions/. Only TOTP second factors work; push, SMS and email don't.
-
-    Never retry automatically when error_code is "credentials_rejected": Okta locks
-    the account after a few failed attempts. Ask the user to fix the credentials.
-
-    Credentials are resolved in order: explicit parameter → environment variable
-    → OS keyring when the local provider is set to `keyring`. When the provider
-    is set to `op`, launch the server through `op run` so the environment is
-    populated at process start.
-
-    Args:
-        url: Target URL to authenticate against (e.g., 'https://portal.company.com').
-        username: Okta username or email. Falls back to OKTA_USERNAME or stored keyring data.
-        password: Okta password. Falls back to OKTA_PASSWORD or stored keyring data.
-        totp_secret: Base32 TOTP secret for automated MFA. Falls back to OKTA_TOTP_SECRET or stored keyring data.
-
-    Returns:
-        JSON: {"success": bool, "domain_key": str|null, "message": str, "url": str}
-        On failure also "error_code": credentials_rejected, passcode_rejected,
-        mfa_unsupported, unexpected_step, handoff_failed, network, http_<n>, or null.
-    """
+    """Authenticate to url via Okta SSO (plain HTTP) and save cookies. Credentials: args -> OKTA_* env -> keyring (or op run). TOTP MFA only (others fail mfa_unsupported). Never retry on error_code='credentials_rejected' (locks account); ask user to fix credentials."""
     perform_login_fn = _attr("perform_login")
     from okta_auth.auth import login as login_mod
 
@@ -322,7 +434,13 @@ async def okta_login(
         async def lazy_credentials() -> Credentials:
             creds = _resolve_server_credentials(username, password, totp_secret, app_settings)
             if not creds.username or not creds.password:
-                raise _MissingCredentialsError(_missing_credentials_payload(url, app_settings))
+                raise _MissingCredentialsError(
+                    _missing_credentials_payload(
+                        url,
+                        app_settings,
+                        getattr(creds, "provider_error", None),
+                    )
+                )
             return Credentials(creds.username, creds.password, creds.totp_secret, creds.totp_code())
 
         try:
@@ -334,7 +452,7 @@ async def okta_login(
                     is_default_account=is_default_account,
                 )
         except _MissingCredentialsError as missing:
-            return json.dumps(missing.payload, indent=2)
+            return _dumps(missing.payload)
         if result.get("success"):
             _put_verified_cache(
                 url,
@@ -342,16 +460,22 @@ async def okta_login(
                     "valid": True,
                     "domain_key": result.get("domain_key"),
                     "message": "Session is active",
-                    "url": url,
+                    "url": _strip_query_string(url),
                 },
             )
-        return json.dumps(result, indent=2)
+        return _dumps(result)
 
     credentials = _resolve_server_credentials(username, password, totp_secret, app_settings)
     resolved_username, resolved_password = credentials.username, credentials.password
 
     if not resolved_username or not resolved_password:
-        return json.dumps(_missing_credentials_payload(url, app_settings), indent=2)
+        return _dumps(
+            _missing_credentials_payload(
+                url,
+                app_settings,
+                getattr(credentials, "provider_error", None),
+            )
+        )
 
     kwargs: dict[str, Any] = {
         "url": url,
@@ -374,142 +498,112 @@ async def okta_login(
                 "valid": True,
                 "domain_key": result.get("domain_key"),
                 "message": "Session is active",
-                "url": url,
+                "url": _strip_query_string(url),
             },
         )
-    return json.dumps(result, indent=2)
+    return _dumps(result)
 
 
 async def okta_check_session(url: str, force_refresh: bool = False) -> str:
-    """Verify if a stored session for a URL is still valid.
-
-    Requests the URL with live stored cookies and checks for a successful
-    response on the same host without a login form. Results for active sessions
-    are cached briefly in memory (validated against the exact URL, session file
-    mtime, and matched cookie expiry) unless `force_refresh` is True.
-
-    Args:
-        url: URL to verify session against. Must match the URL used during login.
-        force_refresh: Skip the in-memory verified-session TTL cache and verify live.
-
-    Returns:
-        JSON: {"valid": bool, "domain_key": str|null, "message": str, "url": str}
-    """
+    """Check if stored cookies for url are active (2xx same-host, non-login). Briefly cached per exact URL/mtime/expiry; pass force_refresh=true to verify live."""
     verify_fn = _attr("verify_session")
     from okta_auth.auth import login as login_mod
 
+    lookup_url = session_store.normalize_lookup_url(url)
     is_real_verify = verify_fn is login_mod.verify_session
     if is_real_verify and not force_refresh:
-        cached = _get_verified_cache(url)
+        cached = _get_verified_cache(lookup_url)
         if cached is not None:
-            return json.dumps(cached, indent=2)
+            return _dumps(cached)
 
     if is_real_verify:
-        before_key = _session_file_key(url)
+        before_key = _session_file_key(lookup_url)
         async with _http_client_scope() as http_client:
-            result = await verify_fn(url=url, http_client=http_client)
+            result = await verify_fn(url=lookup_url, http_client=http_client)
         if result.get("valid") and before_key is not None:
-            _put_verified_cache(url, result, expected_key=before_key)
+            _put_verified_cache(
+                lookup_url,
+                _sanitize_payload(result, raw_url=url),
+                expected_key=before_key,
+            )
         else:
-            _invalidate_verified_cache(url)
+            _invalidate_verified_cache(lookup_url)
     else:
-        result = await verify_fn(url=url)
-    return json.dumps(result, indent=2)
+        result = await verify_fn(url=lookup_url)
+    return _dumps(_sanitize_payload(result, raw_url=url))
 
 
 async def okta_list_sessions() -> str:
-    """List all stored authentication sessions.
-
-    Returns metadata for every saved session including the domain, when it was
-    saved, and cookie/origin counts. Does NOT verify if sessions are still valid —
-    use okta_check_session for that.
-
-    Returns:
-        JSON: {"count": int, "sessions": [{url, domain_key, saved_at_iso, cookie_count, origin_count}]}
-    """
-    sessions = session_store.list_sessions()
-    return json.dumps({"count": len(sessions), "sessions": sessions}, indent=2)
+    """List saved sessions without verifying validity (use okta_check_session to verify)."""
+    sessions = [_trim_session_meta(s) for s in session_store.list_sessions()]
+    return _dumps({"count": len(sessions), "sessions": sessions})
 
 
 async def okta_delete_session(url: str) -> str:
-    """Delete a stored session for a given URL.
-
-    Removes the session file and metadata from ~/.okta-auth/sessions/.
-    The agent will need to re-authenticate to access the service again.
-
-    Args:
-        url: URL whose stored session should be deleted.
-
-    Returns:
-        JSON: {"deleted": bool, "message": str, "url": str}
-    """
+    """Delete the saved session and Okta IdP session for url."""
+    safe_url = _strip_query_string(url)
     _invalidate_verified_cache(url)
     try:
         deleted = session_store.delete_session(url)
     except OSError as exc:
-        return json.dumps(
+        err_msg = session_store.redact_userinfo_in_text(f"Failed to delete session: {exc}", url)
+        return _dumps(
             {
                 "deleted": False,
-                "message": f"Failed to delete session: {exc}",
-                "url": url,
-            },
-            indent=2,
+                "message": err_msg,
+                "url": safe_url,
+            }
         )
     msg = "Session deleted" if deleted else "No session found for this URL"
-    return json.dumps({"deleted": deleted, "message": msg, "url": url}, indent=2)
+    return _dumps({"deleted": deleted, "message": msg, "url": safe_url})
 
 
 async def okta_get_cookies(
     url: str,
     domain_filter: Optional[str] = None,
+    format: Literal["json", "header", "names"] = "json",
 ) -> str:
-    """Retrieve cookies from a stored session.
-
-    Returns the raw cookie data from a stored session. Useful for making
-    authenticated HTTP requests.
-
-    Args:
-        url: URL whose stored session cookies to retrieve.
-        domain_filter: Optional domain substring to filter cookies (e.g., 'okta.com').
-
-    Returns:
-        JSON: {"count": int, "cookies": [{name, value, domain, path, ...}], "url": str}
-        Error: {"error": str, "url": str}
-    """
-    session_path = session_store.get_session_path(url)
+    """Get live cookies for url. format: 'json' (default), 'header' (Cookie header), or 'names' (names only, no secret values)."""
+    safe_url = _strip_query_string(url)
+    lookup_url = session_store.normalize_lookup_url(url)
+    session_path = session_store.get_session_path(lookup_url)
     if not session_path:
-        return json.dumps(
-            {
-                "error": "No stored session found for this URL",
-                "url": url,
-            },
-            indent=2,
-        )
+        return _dumps({"error": "No stored session found for this URL", "url": safe_url})
 
     try:
         with open(session_path, "r", encoding="utf-8") as f:
             data = json.load(f)
     except Exception as exc:
-        return json.dumps(
-            {
-                "error": f"Failed to read session file: {exc}",
-                "url": url,
-            },
-            indent=2,
+        err_msg = session_store.redact_userinfo_in_text(f"Failed to read session file: {exc}", url)
+        return _dumps({"error": err_msg, "url": safe_url})
+
+    now = time.time()
+    raw_cookies = data.get("cookies") if isinstance(data, dict) else None
+    cookies: list[dict[str, Any]] = []
+    for c in raw_cookies or []:
+        if not isinstance(c, dict):
+            continue
+        exp = c.get("expires")
+        if not isinstance(exp, bool) and isinstance(exp, (int, float)) and exp > 0 and exp <= now:
+            continue
+        if domain_filter and domain_filter.lower() not in str(c.get("domain", "")).lower():
+            continue
+        cookies.append(c)
+
+    if format == "header":
+        count, header = _cookie_header_for_url(lookup_url, cookies)
+        return _dumps({"count": count, "header": header, "url": safe_url})
+    if format == "names":
+        names = list(
+            dict.fromkeys(
+                str(c.get("name")) for c in cookies if isinstance(c.get("name"), str) and c["name"]
+            )
         )
+        return _dumps({"count": len(names), "names": names, "url": safe_url})
+    if format != "json":
+        return _dumps({"error": f"Unsupported format: {format}", "url": safe_url})
 
-    cookies = data.get("cookies", [])
-    if domain_filter:
-        cookies = [c for c in cookies if domain_filter.lower() in c.get("domain", "").lower()]
-
-    return json.dumps(
-        {
-            "count": len(cookies),
-            "cookies": cookies,
-            "url": url,
-        },
-        indent=2,
-    )
+    return _dumps({"count": len(cookies), "cookies": cookies, "url": safe_url})
 
 
 def _get_mcp() -> MCPServer:
@@ -570,6 +664,8 @@ def _get_mcp() -> MCPServer:
             open_world_hint=False,
         ),
     )(okta_get_cookies)
+    for tool in server._tool_manager.list_tools():
+        tool.parameters = _compact_schema(tool.parameters)
     _MCP_INSTANCE = server
     return server
 

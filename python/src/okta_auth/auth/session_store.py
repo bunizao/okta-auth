@@ -37,13 +37,51 @@ SESSIONS_DIR = DATA_DIR / "sessions"
 LEGACY_SESSIONS_DIR = LEGACY_DATA_DIR / "sessions"
 
 _URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/@]+)@")
+_SESSION_FILE_USERINFO_RE = re.compile(
+    r"([/\\])([^/\\\s'\"]+)@([A-Za-z0-9._-]+\.(?:meta\.)?json\b)"
+)
 _REQUEST_PATH_SAFE = "/:@!$&'()*+,;=-._~%[]"
 _UNSET: object = object()
 
 
 def normalize_lookup_url(url: str) -> str:
-    """Prepend `https://` when `url` has no leading RFC 3986 scheme (ignores `://` in query)."""
-    return url if _URL_SCHEME_RE.match(url) else f"https://{url}"
+    """Prepend `https://` (or `https:` for protocol-relative `//...`) when `url`
+    has no leading RFC 3986 scheme (ignores `://` in query)."""
+    if _URL_SCHEME_RE.match(url):
+        return url
+    if url.startswith("//"):
+        return f"https:{url}"
+    return f"https://{url}"
+
+
+def redact_userinfo_in_text(
+    text: str,
+    raw_url: Optional[str] = None,
+    raw_domain_key: Optional[str] = None,
+) -> str:
+    """Redact URL userinfo (`user:pass@`) and encoded session filename/domain_key
+    userinfo prefixes (`user_pass@`) from human-readable messages and OS errors
+    without altering unrelated email addresses."""
+    result = _URL_USERINFO_RE.sub(r"\1", text)
+    result = _SESSION_FILE_USERINFO_RE.sub(r"\1\3", result)
+    prefixes: set[str] = set()
+    if raw_url:
+        netloc = urlsplit(normalize_lookup_url(raw_url)).netloc
+        if "@" in netloc:
+            raw_ui = netloc.rsplit("@", 1)[0]
+            if raw_ui:
+                prefixes.add(f"{raw_ui}@")
+                prefixes.add(f"{raw_ui.lower()}@")
+                prefixes.add(f"{raw_ui.lower().replace(':', '_').replace('/', '_')}@")
+    if raw_domain_key and "@" in raw_domain_key:
+        dk_ui = raw_domain_key.rsplit("@", 1)[0]
+        if dk_ui:
+            prefixes.add(f"{dk_ui}@")
+    for prefix in sorted(prefixes, key=len, reverse=True):
+        if prefix in result:
+            result = result.replace(prefix, "")
+    return result
 
 
 def _remove_dot_segments(path: str) -> str:
@@ -92,7 +130,7 @@ def encoded_request_path(url: str) -> str:
 @lru_cache(maxsize=64)
 def _domain_key(url: str) -> str:
     """Derive a filesystem-safe key from a URL's domain."""
-    host = urlparse(url).netloc.lower()
+    host = urlparse(normalize_lookup_url(url)).netloc.lower()
     if not host:
         host = url.lower()
     return host.replace(":", "_").replace("/", "_")

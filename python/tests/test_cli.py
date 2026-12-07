@@ -609,3 +609,650 @@ def test_okta_delete_reports_okta_session_unlink_failure(monkeypatch, tmp_path, 
     payload = json.loads(capsys.readouterr().out)
     assert payload["deleted"] is False
     assert "Failed to delete session" in payload["message"]
+
+
+def test_okta_cli_emits_compact_json_when_piped_and_omits_none_config_fields(
+    monkeypatch, capsys
+) -> None:
+    monkeypatch.setattr(
+        cli,
+        "get_store_status",
+        lambda: {
+            "available": False,
+            "backend": None,
+            "error": None,
+            "username": None,
+            "password_stored": False,
+            "totp_secret_stored": False,
+        },
+    )
+    monkeypatch.setattr(
+        cli,
+        "describe_settings",
+        lambda: {
+            "config_exists": False,
+            "config_path": "/tmp/config.json",
+            "default_url": None,
+            "credential_provider": "keyring",
+            "op_vault": None,
+            "op_item": None,
+            "op_env_file": "/tmp/op.env",
+            "op_env_file_exists": False,
+        },
+    )
+
+    assert cli.main(["config", "--show", "--json"]) == 0
+    out = capsys.readouterr().out.strip()
+    # Piped stdout -> compact single-line JSON with None fields omitted.
+    assert "\n" not in out
+    payload = json.loads(out)
+    assert all(v is not None for v in payload.values())
+    assert "keyring_error" not in payload
+    assert "op_vault" not in payload
+    assert payload["credential_provider"] == "keyring"
+
+
+def test_okta_cookies_filters_expired_and_supports_header_flag(
+    monkeypatch, capsys, tmp_path
+) -> None:
+    import time
+
+    from okta_auth.core import Cookie
+
+    monkeypatch.setattr(cli.session_store, "SESSIONS_DIR", tmp_path / "sessions")
+    url = "https://learning.example.edu/app/page"
+    now = int(time.time())
+    cli.session_store.save_session(
+        url,
+        [
+            Cookie("session", "root-val", "learning.example.edu", "/", now + 3600),
+            Cookie("session", "app-val", "learning.example.edu", "/app", None),
+            Cookie("expired", "old-val", "learning.example.edu", "/", now - 30),
+        ],
+    )
+
+    # Compact JSON output excludes expired cookies.
+    assert cli.main(["cookies", url, "--json"]) == 0
+    raw = capsys.readouterr().out.strip()
+    assert "\n" not in raw
+    parsed = json.loads(raw)
+    assert parsed["count"] == 2
+    assert all(c["name"] != "expired" for c in parsed["cookies"])
+
+    # --header prints a Cookie header directly (longest path first).
+    assert cli.main(["cookies", url, "--header"]) == 0
+    assert capsys.readouterr().out.strip() == "session=app-val; session=root-val"
+
+    # URL path parameters (/app;v=1) must NOT match Path=/app (RFC 6265).
+    assert cli.main(["cookies", "https://learning.example.edu/app;v=1", "--header"]) == 0
+    assert capsys.readouterr().out.strip() == "session=root-val"
+
+
+def test_okta_login_json_suppresses_stderr_progress(monkeypatch, capsys) -> None:
+    async def fake_perform_login(**kwargs):
+        kwargs["progress"]("Opening portal.example.com")
+        kwargs["progress"]("Signing in at example.okta.com")
+        return {
+            "success": True,
+            "domain_key": "portal.example.com",
+            "message": "Session saved for portal.example.com",
+            "url": kwargs["url"],
+        }
+
+    monkeypatch.setattr(cli, "perform_login", fake_perform_login)
+    monkeypatch.setattr(cli.session_store, "get_session_path", lambda url: None)
+    monkeypatch.setattr(cli, "load_settings", lambda: AppSettings())
+    monkeypatch.setattr(cli, "load_stored_credentials", lambda: StoredCredentials())
+
+    exit_code = cli.main(
+        [
+            "login",
+            "https://portal.example.com",
+            "--username",
+            "user@example.com",
+            "--password",
+            "secret",
+            "--json",
+        ]
+    )
+    assert exit_code == 0
+    captured = capsys.readouterr()
+    assert "\n" not in captured.out.strip()
+    assert captured.err == ""
+
+
+def test_okta_cookies_handles_null_cookies_bool_expires_and_header_security(
+    monkeypatch, capsys, tmp_path
+) -> None:
+    import time
+
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setattr(cli.session_store, "SESSIONS_DIR", sessions_dir)
+    sessions_dir.mkdir(parents=True)
+
+    # 1. {"cookies": null} must not crash with TypeError.
+    null_file = sessions_dir / "null.example.edu.json"
+    null_file.write_text(json.dumps({"cookies": None}), encoding="utf-8")
+    assert cli.main(["cookies", "https://null.example.edu/", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "count": 0,
+        "cookies": [],
+        "url": "https://null.example.edu/",
+    }
+
+    # 2. Exact-host policy (never parent/other host even with --domain), Secure flag,
+    # empty domain, schemeless URL, bool expires, and query/fragment stripping.
+    now = int(time.time())
+    app_file = sessions_dir / "app.example.edu.json"
+    app_file.write_text(
+        json.dumps(
+            {
+                "cookies": [
+                    {
+                        "name": "sid",
+                        "value": "exact-val",
+                        "domain": "app.example.edu",
+                        "path": "/",
+                        "secure": True,
+                        "expires": now + 3600,
+                    },
+                    {
+                        "name": "parent_only",
+                        "value": "parent-val",
+                        "domain": ".example.edu",
+                        "path": "/",
+                        "secure": True,
+                        "expires": now + 3600,
+                    },
+                    {
+                        "name": "okta_sid",
+                        "value": "secret-idp",
+                        "domain": "example.okta.com",
+                        "path": "/",
+                        "secure": True,
+                        "expires": now + 3600,
+                    },
+                    {
+                        "name": "prefs",
+                        "value": "light",
+                        "domain": "app.example.edu",
+                        "path": "/",
+                        "secure": False,
+                        "expires": True,
+                    },
+                    {
+                        "name": "empty_dom",
+                        "value": "bad",
+                        "domain": "",
+                        "path": "/",
+                        "secure": False,
+                        "expires": now + 3600,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert cli.main(["cookies", "https://app.example.edu/", "--header"]) == 0
+    assert capsys.readouterr().out.strip() == "sid=exact-val; prefs=light"
+
+    # --domain narrows ONLY within exact host; it NEVER enables other hosts or parent domains.
+    assert (
+        cli.main(["cookies", "https://app.example.edu/", "--domain", "okta.com", "--header"]) == 1
+    )
+    assert "secret-idp" not in capsys.readouterr().out
+
+    assert (
+        cli.main(["cookies", "https://app.example.edu/", "--domain", "example.edu", "--header"])
+        == 0
+    )
+    assert capsys.readouterr().out.strip() == "sid=exact-val; prefs=light"
+
+    # http:// omits Secure cookies.
+    assert cli.main(["cookies", "http://app.example.edu/", "--header"]) == 0
+    assert capsys.readouterr().out.strip() == "prefs=light"
+
+    # Schemeless URL normalizes to https://.
+    assert cli.main(["cookies", "app.example.edu", "--header"]) == 0
+    assert capsys.readouterr().out.strip() == "sid=exact-val; prefs=light"
+
+    # Query/fragment secrets are stripped from ALL cookie JSON outputs and errors.
+    secret_url = "https://app.example.edu/cb?code=QUERY_SECRET#token=FRAG_SECRET"
+    assert cli.main(["cookies", secret_url, "--json"]) == 0
+    out_json = capsys.readouterr().out
+    assert "QUERY_SECRET" not in out_json and "FRAG_SECRET" not in out_json
+    assert json.loads(out_json)["url"] == "https://app.example.edu/cb"
+
+    assert cli.main(["cookies", secret_url, "--header", "--json"]) == 0
+    out_hdr = capsys.readouterr().out
+    assert "QUERY_SECRET" not in out_hdr and "FRAG_SECRET" not in out_hdr
+    assert json.loads(out_hdr)["url"] == "https://app.example.edu/cb"
+
+    # No-match --header --json stderr error strips query/fragment too.
+    assert cli.main(["cookies", secret_url, "--domain", "okta.com", "--header", "--json"]) == 1
+    err_nomatch = capsys.readouterr().err
+    assert "QUERY_SECRET" not in err_nomatch and "FRAG_SECRET" not in err_nomatch
+    assert json.loads(err_nomatch)["url"] == "https://app.example.edu/cb"
+
+    # Missing-session --json stderr error strips query/fragment too.
+    missing_secret_url = "https://missing.example.edu/cb?code=QUERY_SECRET#token=FRAG_SECRET"
+    assert cli.main(["cookies", missing_secret_url, "--json"]) == 1
+    err_missing = capsys.readouterr().err
+    assert "QUERY_SECRET" not in err_missing and "FRAG_SECRET" not in err_missing
+    assert json.loads(err_missing)["url"] == "https://missing.example.edu/cb"
+
+
+def test_okta_cookies_normalizes_schemeless_path_and_non_ascii_percent_encoding(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    import time
+
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setattr(cli.session_store, "SESSIONS_DIR", sessions_dir)
+    sessions_dir.mkdir(parents=True)
+    now = int(time.time())
+    (sessions_dir / "app.example.test.json").write_text(
+        json.dumps(
+            {
+                "cookies": [
+                    {
+                        "name": "sub_sid",
+                        "value": "sub-val",
+                        "domain": "app.example.test",
+                        "path": "/sub",
+                        "secure": True,
+                        "expires": now + 3600,
+                    },
+                    {
+                        "name": "cafe_sid",
+                        "value": "cafe-val",
+                        "domain": "app.example.test",
+                        "path": "/caf%C3%A9",
+                        "secure": True,
+                        "expires": now + 3600,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Schemeless URL with path (`app.example.test/sub`) finds `app.example.test.json`!
+    assert cli.main(["cookies", "app.example.test/sub", "--header"]) == 0
+    assert capsys.readouterr().out.strip() == "sub_sid=sub-val"
+
+    # Non-ASCII path (`/café` and schemeless `app.example.test/café/menu`) matches `Path=/caf%C3%A9`!
+    assert cli.main(["cookies", "https://app.example.test/café", "--header"]) == 0
+    assert capsys.readouterr().out.strip() == "cafe_sid=cafe-val"
+
+    assert cli.main(["cookies", "app.example.test/café/menu", "--header"]) == 0
+    assert capsys.readouterr().out.strip() == "cafe_sid=cafe-val"
+
+    # Schemeless URL whose query contains `://` must still normalize to `https://`!
+    assert (
+        cli.main(
+            [
+                "cookies",
+                "app.example.test/café?next=https://other.example.test/",
+                "--header",
+            ]
+        )
+        == 0
+    )
+    assert capsys.readouterr().out.strip() == "cafe_sid=cafe-val"
+
+
+def test_okta_cookies_rfc3986_dot_segments_preserve_trailing_slash(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    import time
+
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setattr(cli.session_store, "SESSIONS_DIR", sessions_dir)
+    sessions_dir.mkdir(parents=True)
+    now = int(time.time())
+    (sessions_dir / "example.test.json").write_text(
+        json.dumps(
+            {
+                "cookies": [
+                    {
+                        "name": "app_slash",
+                        "value": "v1",
+                        "domain": "example.test",
+                        "path": "/app/",
+                        "secure": True,
+                        "expires": now + 3600,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    for matching_url in (
+        "https://example.test/app/.",
+        "https://example.test/app/sub/..",
+        "https://example.test/app/./",
+        "https://example.test/app/.?x=1",
+    ):
+        assert cli.main(["cookies", matching_url, "--header"]) == 0, matching_url
+        assert capsys.readouterr().out.strip() == "app_slash=v1", matching_url
+
+    # `/app` (no trailing slash) must NOT match `Path=/app/`.
+    assert cli.main(["cookies", "https://example.test/app", "--header"]) == 1
+    assert "No live cookies match this URL" in capsys.readouterr().err
+
+
+def test_okta_login_json_and_mcp_surface_1password_error_instead_of_generic_missing(
+    monkeypatch, capsys, tmp_path
+) -> None:
+    import asyncio
+
+    from okta_auth import adapter, onepassword, server
+
+    async def fail_perform_login(**kwargs):
+        raise AssertionError("sign-in must not start without credentials")
+
+    settings = AppSettings(default_url="https://portal.example.com", credential_provider="op")
+    monkeypatch.setattr(cli, "perform_login", fail_perform_login)
+    monkeypatch.setattr(cli, "load_settings", lambda: settings)
+    monkeypatch.setattr(cli.session_store, "SESSIONS_DIR", tmp_path / "sessions")
+    monkeypatch.setenv("OKTA_USERNAME", "op://Private/Okta/username")
+    monkeypatch.setenv("OKTA_PASSWORD", "op://Private/Okta/password")
+    monkeypatch.delenv("OKTA_TOTP_SECRET", raising=False)
+
+    # 1. Mock `op` failing with "1Password vault locked" -> `login --json` returns structured JSON
+    #    with the actual 1Password failure reason (not only "Username is required") and strips
+    #    query, fragment, and userinfo from the returned URL!
+    monkeypatch.setattr(
+        onepassword,
+        "read_refs",
+        lambda _refs: (_ for _ in ()).throw(onepassword.OpError("1Password vault locked", 1)),
+    )
+    sensitive_url = "https://user:secret@app.example/login?state=synthetic#frag=1"
+    exit_code = cli.main(["login", sensitive_url, "--json"])
+    assert exit_code == 1
+    captured1 = capsys.readouterr()
+    out = captured1.out.strip()
+    assert "\n" not in out
+    assert "?state=" not in out and "?state=" not in captured1.err
+    assert "user:secret@" not in out and "user:secret@" not in captured1.err
+    assert "#frag=" not in out and "#frag=" not in captured1.err
+    payload = json.loads(out)
+    assert payload["success"] is False
+    assert payload["url"] == "https://app.example/login"
+    assert (
+        "Could not read the username and password from 1Password: 1Password vault locked"
+        in payload["message"]
+    )
+
+    # 2. MCP `okta_login` and `adapter.ensure_login` also surface the 1Password failure
+    #    and sanitize query/fragment/userinfo from MCP error payload URL.
+    monkeypatch.setattr(server, "load_settings", lambda: settings)
+    monkeypatch.setattr(server, "perform_login", fail_perform_login)
+    mcp_raw = asyncio.run(server.okta_login(sensitive_url))
+    assert "?state=" not in mcp_raw and "user:secret@" not in mcp_raw and "#frag=" not in mcp_raw
+    mcp_payload = json.loads(mcp_raw)
+    assert mcp_payload["success"] is False
+    assert mcp_payload["url"] == "https://app.example/login"
+    assert "1Password vault locked" in mcp_payload["message"]
+
+    monkeypatch.setattr(
+        "okta_auth.runtime_credentials.load_settings",
+        lambda: settings,
+    )
+    with pytest.raises(adapter.OktaAdapterError, match="1Password vault locked"):
+        adapter.ensure_login("https://portal.example.com")
+
+    # 3. Real `install_fake_op(..., fail=True)` still surfaces op exit status without leaking stderr.
+    monkeypatch.undo()
+    monkeypatch.setattr(cli, "perform_login", fail_perform_login)
+    monkeypatch.setattr(cli, "load_settings", lambda: settings)
+    monkeypatch.setattr(cli.session_store, "SESSIONS_DIR", tmp_path / "sessions")
+    monkeypatch.setenv("OKTA_USERNAME", "op://Private/Okta/username")
+    monkeypatch.setenv("OKTA_PASSWORD", "op://Private/Okta/password")
+    monkeypatch.delenv("OKTA_TOTP_SECRET", raising=False)
+    install_fake_op(monkeypatch, {}, fail=True)
+
+    assert cli.main(["login", "https://portal.example.com", "--json"]) == 1
+    captured = capsys.readouterr()
+    payload2 = json.loads(captured.out.strip())
+    assert payload2["success"] is False
+    assert (
+        "Could not read the username and password from 1Password: op inject exited with status 1"
+        in payload2["message"]
+    )
+    assert "dismissed" not in payload2["message"]
+    assert "dismissed" not in captured.err
+
+
+def test_okta_cli_sanitizes_urls_in_check_and_http_login_json_responses(
+    monkeypatch, capsys, tmp_path
+) -> None:
+    monkeypatch.setattr(cli.session_store, "SESSIONS_DIR", tmp_path / "sessions")
+    monkeypatch.setattr(cli, "load_settings", lambda: AppSettings())
+    monkeypatch.setattr(cli, "load_stored_credentials", lambda: StoredCredentials())
+
+    # 1. Empty store `okta check --json` strips userinfo, query, and fragment.
+    check_url = "https://user:dummy@round10.invalid/?state=marker#frag"
+    assert cli.main(["check", "--json", check_url]) == 1
+    check_cap = capsys.readouterr()
+    for leak in ("user:dummy@", "?state=marker", "#frag"):
+        assert leak not in check_cap.out
+        assert leak not in check_cap.err
+    check_payload = json.loads(check_cap.out.strip())
+    assert check_payload["valid"] is False
+    assert check_payload["url"] == "https://round10.invalid/"
+
+    # 2. `okta login --json` rejecting `http://` strips userinfo, query, and fragment.
+    http_url = "http://user:dummy@round10.invalid/?state=marker#frag"
+    assert (
+        cli.main(
+            [
+                "login",
+                "--json",
+                http_url,
+                "--username",
+                "dummy@example.edu",
+                "--password",
+                "dummy-pass",
+            ]
+        )
+        == 1
+    )
+    login_cap = capsys.readouterr()
+    for leak in ("user:dummy@", "?state=marker", "#frag"):
+        assert leak not in login_cap.out
+        assert leak not in login_cap.err
+    login_payload = json.loads(login_cap.out.strip())
+    assert login_payload["success"] is False
+    assert login_payload["url"] == "http://round10.invalid/"
+    assert "https" in login_payload["message"]
+
+
+def test_okta_cli_strips_userinfo_from_schemeless_cookies_and_expired_check_domain_key(
+    monkeypatch, capsys, tmp_path
+) -> None:
+    import time
+
+    from okta_auth.core import Cookie
+
+    monkeypatch.setattr(cli.session_store, "SESSIONS_DIR", tmp_path / "sessions")
+
+    # 1. Empty store schemeless & protocol-relative URLs with userinfo:
+    for empty_url in (
+        "user:dummy@example.invalid/?q=x#f",
+        "//user:dummy@example.invalid/?q=x#f",
+    ):
+        assert cli.main(["cookies", "--json", empty_url]) == 1
+        cookies_cap = capsys.readouterr()
+        for leak in ("user:dummy@", "user_dummy@", "?q=x", "#f"):
+            assert leak not in cookies_cap.out
+            assert leak not in cookies_cap.err
+        cookies_payload = json.loads(cookies_cap.err.strip())
+        assert cookies_payload["url"] == "https://example.invalid/"
+
+    # 2. Protocol-relative `//example.invalid/` locates an existing `example.invalid.json` session!
+    cli.session_store.save_session(
+        "https://example.invalid/",
+        [Cookie("sid", "proto-live", "example.invalid", "/", int(time.time()) + 3600)],
+    )
+    assert cli.main(["cookies", "--header", "//example.invalid/"]) == 0
+    assert capsys.readouterr().out.strip() == "sid=proto-live"
+
+    # 3. Pre-upgrade legacy `user_dummy@example.invalid.json` session remains reachable on
+    #    both `check` and `delete` while redacting `domain_key` and `url` in JSON output!
+    userinfo_url = "https://user:dummy@example.invalid/"
+    sessions_dir = tmp_path / "sessions"
+    legacy_file = sessions_dir / "user_dummy@example.invalid.json"
+    legacy_file.write_text(
+        json.dumps(
+            {
+                "cookies": [
+                    {
+                        "name": "sid",
+                        "value": "legacy-expired",
+                        "domain": "example.invalid",
+                        "path": "/",
+                        "expires": int(time.time()) - 60,
+                    }
+                ],
+                "origins": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli.main(["check", "--json", userinfo_url]) == 1
+    legacy_check_cap = capsys.readouterr()
+    for leak in ("user:dummy@", "user_dummy@"):
+        assert leak not in legacy_check_cap.out
+        assert leak not in legacy_check_cap.err
+    legacy_check = json.loads(legacy_check_cap.out.strip())
+    assert legacy_check["valid"] is False
+    assert legacy_check["message"] == "Session expired or invalid"
+    assert legacy_check["domain_key"] == "example.invalid"
+    assert legacy_check["url"] == "https://example.invalid/"
+
+    assert cli.main(["delete", "--json", userinfo_url]) == 0
+    legacy_del_cap = capsys.readouterr()
+    for leak in ("user:dummy@", "user_dummy@"):
+        assert leak not in legacy_del_cap.out
+        assert leak not in legacy_del_cap.err
+    legacy_del = json.loads(legacy_del_cap.out.strip())
+    assert legacy_del["deleted"] is True
+    assert legacy_del["url"] == "https://example.invalid/"
+    assert not legacy_file.exists()
+
+
+def test_okta_cli_protocol_relative_check_and_userinfo_message_redaction(
+    monkeypatch, capsys, tmp_path
+) -> None:
+    import time
+
+    import httpx
+
+    from okta_auth.auth import login as login_mod
+    from okta_auth.core import Cookie
+    from okta_auth.core.client import Client
+
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setattr(cli.session_store, "SESSIONS_DIR", sessions_dir)
+
+    # 1. Protocol-relative `//example.invalid/` against a live stored session returns valid=True.
+    cli.session_store.save_session(
+        "https://example.invalid/",
+        [Cookie("sid", "live-proto-sid", "example.invalid", "/", int(time.time()) + 3600)],
+    )
+
+    class OkTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            assert request.url.scheme == "https"
+            assert request.url.host == "example.invalid"
+            assert "sid=live-proto-sid" in request.headers.get("cookie", "")
+            return httpx.Response(200, text="<html>Signed in</html>")
+
+    real_client_init = Client.__init__
+
+    def patched_client_init(self, transport=None, *args, **kwargs):
+        real_client_init(self, OkTransport(), *args, **kwargs)
+
+    monkeypatch.setattr(Client, "__init__", patched_client_init)
+    assert cli.main(["check", "--json", "//example.invalid/"]) == 0
+    check_cap = capsys.readouterr()
+    check_payload = json.loads(check_cap.out.strip())
+    assert check_payload["valid"] is True
+    assert check_payload["domain_key"] == "example.invalid"
+    assert check_payload["url"] == "https://example.invalid/"
+
+    # 2. Same-host login to `https://user:dummy@example.invalid/` redacts `user_dummy@` from `message` too.
+    monkeypatch.setattr(Client, "__init__", real_client_init)
+    from okta_auth.core.sign_in import SignInResult
+
+    async def fake_sign_in(**kwargs):
+        return SignInResult(
+            cookies=[Cookie("app_sid", "v1", "example.invalid", "/", int(time.time()) + 3600)],
+            landing_url="https://example.invalid/",
+            device_token=None,
+            okta_session=[],
+        )
+
+    monkeypatch.setattr(login_mod, "sign_in", fake_sign_in)
+    userinfo_url = "https://user:dummy@example.invalid/"
+    assert (
+        cli.main(
+            [
+                "login",
+                "--json",
+                userinfo_url,
+                "--username",
+                "alice@example.edu",
+                "--password",
+                "secret",
+            ]
+        )
+        == 0
+    )
+    login_cap = capsys.readouterr()
+    for leak in ("user:dummy@", "user_dummy@"):
+        assert leak not in login_cap.out
+        assert leak not in login_cap.err
+    login_payload = json.loads(login_cap.out.strip())
+    assert login_payload["success"] is True
+    assert login_payload["domain_key"] == "example.invalid"
+    assert login_payload["url"] == "https://example.invalid/"
+    assert login_payload["message"] == "Session saved for example.invalid"
+
+    # 3. PermissionError on legacy `user_dummy@example.invalid.json` never leaks `user_dummy@` in
+    #    `delete --json` or `cookies --json` error messages.
+    legacy_file = sessions_dir / "user_dummy@example.invalid.json"
+    legacy_file.write_text('{"cookies": []}', encoding="utf-8")
+
+    def fail_delete(_url: str) -> bool:
+        raise PermissionError(13, "Permission denied", str(legacy_file))
+
+    monkeypatch.setattr(cli.session_store, "delete_session", fail_delete)
+    assert cli.main(["delete", "--json", userinfo_url]) == 1
+    del_cap = capsys.readouterr()
+    for leak in ("user:dummy@", "user_dummy@"):
+        assert leak not in del_cap.out
+        assert leak not in del_cap.err
+    del_payload = json.loads(del_cap.out.strip())
+    assert del_payload["deleted"] is False
+    assert "Permission denied" in del_payload["message"]
+
+    orig_open = open
+
+    def fail_open(path, *args, **kwargs):
+        if str(path) == str(legacy_file):
+            raise PermissionError(13, "Permission denied", str(legacy_file))
+        return orig_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", fail_open)
+    assert cli.main(["cookies", "--json", userinfo_url]) == 1
+    ck_cap = capsys.readouterr()
+    for leak in ("user:dummy@", "user_dummy@"):
+        assert leak not in ck_cap.out
+        assert leak not in ck_cap.err
+    ck_payload = json.loads(ck_cap.err.strip())
+    assert "Permission denied" in ck_payload["error"]
