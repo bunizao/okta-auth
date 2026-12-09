@@ -4,12 +4,16 @@ its output can echo a reference or a secret."""
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
 import time
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
 from urllib.parse import parse_qs, urlparse
 
 from okta_auth.core.totp import totp
@@ -18,6 +22,12 @@ from okta_auth.core.totp import totp
 TIMEOUT_SECONDS = 60
 
 RunOp = Callable[[list[str], "str | None"], str]
+_TotpMode = Literal["otp", "secret"]
+_REAL_SUBPROCESS_RUN = subprocess.run
+_MEMORY_MODE_CACHE: weakref.WeakKeyDictionary[object, dict[str, _TotpMode]] = (
+    weakref.WeakKeyDictionary()
+)
+_DISK_MODE_CACHE: dict[Path, dict[str, _TotpMode]] = {}
 
 
 class OpError(Exception):
@@ -71,14 +81,102 @@ def read_refs(refs: list[str], run: RunOp = run_op) -> list[str]:
 def read_totp_code(ref: str, now: Callable[[], float] = time.time, run: RunOp = run_op) -> str:
     """The current code of a 1Password one-time password field, so the secret never
     leaves 1Password. A field that holds a plain base32 secret has no code to give;
-    for that one, read the secret and compute the code here."""
+    for that one, read the secret and compute the code here (and cache that mode so
+    subsequent calls skip the failing `?attribute=otp` subprocess)."""
+    mode = _get_cached_totp_mode(ref, run)
+    if mode == "secret":
+        try:
+            [value] = read_refs([ref], run)
+            return totp(totp_secret_of(value), now())
+        except Exception:
+            _set_cached_totp_mode(ref, None, run)
+            raise
     try:
-        return run(["read", "--no-newline", f"{ref}?attribute=otp"], None).strip()
+        code = run(["read", "--no-newline", f"{ref}?attribute=otp"], None).strip()
+        if mode != "otp":
+            _set_cached_totp_mode(ref, "otp", run)
+        return code
     except OpError as error:
         if error.status is None:
             raise
     [value] = read_refs([ref], run)
-    return totp(totp_secret_of(value), now())
+    trimmed = value.strip()
+    code = totp(totp_secret_of(trimmed), now())
+    # Never downgrade an otpauth:// OTP field to "secret" mode; an earlier
+    # `?attribute=otp` failure on a real OTP field was transient (e.g. cancelled prompt).
+    if not trimmed.lower().startswith("otpauth://"):
+        _set_cached_totp_mode(ref, "secret", run)
+    return code
+
+
+def _totp_modes_file() -> Path:
+    from okta_auth.auth import session_store
+
+    return session_store.SESSIONS_DIR.parent / "op-totp-modes.json"
+
+
+def _use_disk_cache(run: RunOp) -> bool:
+    return run is run_op and subprocess.run is _REAL_SUBPROCESS_RUN
+
+
+def _cache_key(run: RunOp) -> object:
+    return subprocess.run if run is run_op else run
+
+
+def _get_cached_totp_mode(ref: str, run: RunOp) -> _TotpMode | None:
+    if not _use_disk_cache(run):
+        return _MEMORY_MODE_CACHE.get(_cache_key(run), {}).get(ref)
+    path = _totp_modes_file()
+    modes = _DISK_MODE_CACHE.get(path)
+    if modes is None:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            modes = (
+                {k: v for k, v in data.items() if isinstance(k, str) and v in ("otp", "secret")}
+                if isinstance(data, dict)
+                else {}
+            )
+        except (OSError, ValueError):
+            modes = {}
+        _DISK_MODE_CACHE[path] = modes
+    return modes.get(ref)
+
+
+def _set_cached_totp_mode(ref: str, mode: _TotpMode | None, run: RunOp) -> None:
+    if not _use_disk_cache(run):
+        key = _cache_key(run)
+        try:
+            modes = _MEMORY_MODE_CACHE.get(key)
+            if modes is None:
+                modes = {}
+                _MEMORY_MODE_CACHE[key] = modes
+        except TypeError:
+            return
+        if mode is None:
+            modes.pop(ref, None)
+        else:
+            modes[ref] = mode
+        return
+    path = _totp_modes_file()
+    modes = dict(_DISK_MODE_CACHE.get(path, {}))
+    if mode is None:
+        if ref not in modes:
+            return
+        modes.pop(ref, None)
+    elif modes.get(ref) == mode:
+        return
+    else:
+        modes[ref] = mode
+    _DISK_MODE_CACHE[path] = modes
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(modes, f, indent=2)
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def totp_secret_of(value: str) -> str:

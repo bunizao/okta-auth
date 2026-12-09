@@ -204,3 +204,224 @@ def test_reports_which_interface_it_asks() -> None:
         f"{OKTA} already has a session",
         f"Posting the SAML response to {GP}",
     ]
+
+
+def test_caches_the_winning_interface_and_reuses_okta_session_without_idx_or_credentials() -> None:
+    from okta_auth.core.idx import Credentials
+
+    fake, run = setup(gp_saml=["portal"])
+    first = run()
+    assert prelogins(fake.requests) == ["/ssl-vpn/prelogin.esp", "/global-protect/prelogin.esp"]
+    assert [c.name for c in first.okta_session] == ["JSESSIONID", "sid"]
+    assert "okta-session" not in repr(first)
+
+    fake.requests.clear()
+    cred_loads = 0
+
+    async def load_creds() -> Credentials:
+        nonlocal cred_loads
+        cred_loads += 1
+        return Credentials(USERNAME, PASSWORD, TOTP_SECRET)
+
+    second = run(
+        username="",
+        password="",
+        totp_secret=None,
+        okta_session=first.okta_session,
+        credentials_resolver=load_creds,
+    )
+    assert cred_loads == 0
+    assert prelogins(fake.requests) == ["/global-protect/prelogin.esp"]
+    assert not any(r.url.path.startswith("/idp/idx/") for r in fake.requests)
+    assert second.cookie == GP_COOKIE
+
+
+def test_races_portal_in_parallel_when_gateway_hangs_and_cancels_the_hanging_gateway() -> None:
+    import time
+
+    import httpx
+
+    fake, run = setup(gp_saml=["portal"], okta_session=True)
+    gateway_cancelled = False
+
+    class SlowGatewayTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal gateway_cancelled
+            if request.url.path == "/ssl-vpn/prelogin.esp":
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    gateway_cancelled = True
+                    raise
+            return await fake.transport.handle_async_request(request)
+
+    t0 = time.perf_counter()
+    result = run(transport=SlowGatewayTransport(), hedge_delay=0.025)
+    elapsed = time.perf_counter() - t0
+
+    assert result.interface == "portal"
+    assert result.cookie == GP_COOKIE
+    assert gateway_cancelled is True
+    assert elapsed < 0.5
+    # Gateway was only cancelled (slow), not failed, so portal must NOT be persisted.
+    assert result.persist_interface is False
+
+
+def test_prefers_gateway_when_both_interfaces_offer_saml_even_if_portal_answers_slightly_faster() -> (
+    None
+):
+    import httpx
+
+    fake, run = setup(gp_saml=["gateway", "portal"], okta_session=True)
+
+    class SlightlySlowerGateway(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/ssl-vpn/prelogin.esp":
+                await asyncio.sleep(0.015)
+            return await fake.transport.handle_async_request(request)
+
+    result = run(transport=SlightlySlowerGateway(), hedge_delay=0.0)
+    assert result.interface == "gateway"
+    assert result.cookie == GP_COOKIE
+
+
+def test_does_not_cache_portal_when_gateway_was_only_slow_and_scopes_cache_per_http_client() -> (
+    None
+):
+    from okta_auth.core import globalprotect as gp_mod
+    from okta_auth.core.client import make_http_client
+
+    fake, _ = setup(gp_saml=["portal"], okta_session=True)
+    gp_mod._DEFAULT_INTERFACE_CACHE.clear()
+
+    async def run_isolated_clients() -> None:
+        # Custom http_client #1 learns portal -> cached on client1 ONLY, not global default!
+        async with make_http_client(fake.transport) as client1:
+            r1 = await sign_in_globalprotect(
+                server=GP,
+                username=USERNAME,
+                password=PASSWORD,
+                totp_secret=TOTP_SECRET,
+                http_client=client1,
+                now=now,
+            )
+            assert r1.interface == "portal"
+            assert r1.persist_interface is True
+            assert GP not in gp_mod._DEFAULT_INTERFACE_CACHE
+
+            fake.requests.clear()
+            r2 = await sign_in_globalprotect(
+                server=GP,
+                username=USERNAME,
+                password=PASSWORD,
+                totp_secret=TOTP_SECRET,
+                http_client=client1,
+                now=now,
+            )
+            assert r2.interface == "portal"
+            assert prelogins(fake.requests) == ["/global-protect/prelogin.esp"]
+
+        # Distinct custom http_client #2 does NOT inherit client1's cached portal!
+        fake.requests.clear()
+        async with make_http_client(fake.transport) as client2:
+            r3 = await sign_in_globalprotect(
+                server=GP,
+                username=USERNAME,
+                password=PASSWORD,
+                totp_secret=TOTP_SECRET,
+                http_client=client2,
+                now=now,
+            )
+            assert r3.interface == "portal"
+            assert prelogins(fake.requests) == [
+                "/ssl-vpn/prelogin.esp",
+                "/global-protect/prelogin.esp",
+            ]
+
+    asyncio.run(run_isolated_clients())
+
+
+def test_winning_probe_transfers_redirect_host_cookies_and_discards_loser() -> None:
+    import base64
+
+    import httpx
+
+    from fake_sso import GP_APP_PATH, SAML_RESPONSE
+
+    regional_host = "regional.vpn.example.edu"
+    fake = fake_sso(FakeOptions(now=now, gp_saml=["portal"], gp_binding="POST"))
+
+    def override(request: RecordedRequest) -> httpx.Response | None:
+        if request.url.host == GP and request.url.path == "/ssl-vpn/prelogin.esp":
+            return httpx.Response(
+                404,
+                headers={"set-cookie": "gp_loser=bad; Path=/; Secure"},
+                text="not found",
+            )
+        if request.url.host == GP and request.url.path == "/global-protect/prelogin.esp":
+            return httpx.Response(
+                302,
+                headers={
+                    "location": f"https://{regional_host}/global-protect/prelogin.esp",
+                    "set-cookie": "gp_portal=p1; Path=/; Secure",
+                },
+            )
+        if request.url.host == regional_host and request.url.path == "/global-protect/prelogin.esp":
+            saml_post = (
+                f'<form method="POST" action="https://{OKTA}{GP_APP_PATH}">'
+                '<input name="SAMLRequest" value="gprequest">'
+                "</form>"
+            )
+            encoded = base64.b64encode(saml_post.encode()).decode()
+            xml = (
+                "<prelogin-response><status>Success</status>"
+                "<saml-auth-method>POST</saml-auth-method>"
+                f"<saml-request>{encoded}</saml-request></prelogin-response>"
+            )
+            return httpx.Response(
+                200,
+                headers={
+                    "content-type": "application/xml",
+                    "set-cookie": "gp_region=r1; Path=/; Secure",
+                },
+                text=xml,
+            )
+        if (
+            request.url.host == OKTA
+            and request.url.path == GP_APP_PATH
+            and request.cookies.get("sid") == "okta-session"
+        ):
+            form = (
+                f'<form method="POST" action="https://{regional_host}/SAML20/SP/ACS">'
+                f'<input name="SAMLResponse" value="{SAML_RESPONSE}">'
+                "</form>"
+            )
+            return httpx.Response(200, headers={"content-type": "text/html"}, text=form)
+        if request.url.host == regional_host and request.url.path == "/SAML20/SP/ACS":
+            assert request.cookies.get("gp_region") == "r1"
+            assert "gp_loser" not in request.cookies
+            return httpx.Response(
+                200,
+                headers={
+                    "saml-auth-status": "1",
+                    "saml-username": USERNAME,
+                    "prelogin-cookie": "gp-cookie-from-regional",
+                },
+                text="ok",
+            )
+        return None
+
+    fake.set_override(override)
+    result = asyncio.run(
+        sign_in_globalprotect(
+            server=GP,
+            username=USERNAME,
+            password=PASSWORD,
+            totp_secret=TOTP_SECRET,
+            transport=fake.transport,
+            now=now,
+        )
+    )
+    assert result.interface == "portal"
+    assert result.cookie == "gp-cookie-from-regional"
+    assert all("gp_loser" not in r.cookies for r in fake.requests)

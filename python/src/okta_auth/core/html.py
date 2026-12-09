@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-
-import httpx
+from typing import TYPE_CHECKING
 
 from .errors import OktaSignInError, where
+
+if TYPE_CHECKING:
+    import httpx
 
 
 @dataclass
@@ -15,6 +17,9 @@ class SamlForm:
 
 
 _STATE_TOKEN = re.compile(r"""stateToken["']?\s*[=:]\s*["']([^"']+)["']""")
+_HAS_INPUT = re.compile(r"<input\b", re.IGNORECASE)
+_COMMENT = re.compile(r"<!--[\s\S]*?-->")
+_IGNORED_TAG = re.compile(r"<(script|style|template)\b[^>]*>[\s\S]*?</\1\s*>", re.IGNORECASE)
 _INPUT = re.compile(r"<input\b[^>]*>", re.IGNORECASE)
 _FORM = re.compile(r"<form\b[^>]*>", re.IGNORECASE)
 _ATTRIBUTE = re.compile(r"""\s([\w-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?""")
@@ -26,10 +31,10 @@ _JS_UNICODE = re.compile(r"\\u([0-9a-f]{4})", re.IGNORECASE)
 def is_login_page(html: str) -> bool:
     """An HTTP 200 on the target host may still be a sign-in form. Ignore templates
     and hidden fields so embedded login markup does not invalidate a session."""
-    content = re.sub(r"<!--[\s\S]*?-->", "", html)
-    content = re.sub(
-        r"<(script|style|template)\b[^>]*>[\s\S]*?</\1\s*>", "", content, flags=re.IGNORECASE
-    )
+    if not _HAS_INPUT.search(html):
+        return False
+    content = _COMMENT.sub("", html)
+    content = _IGNORED_TAG.sub("", content)
     for match in _INPUT.finditer(content):
         attributes = _read_attributes(match.group(0))
         input_type = attributes.get("type", "").lower()
@@ -75,6 +80,9 @@ def read_saml_form(html: str, field: str = "SAMLResponse") -> SamlForm | None:
     the SAMLRequest to Okta. Attribute values are HTML-entity-encoded.
 
     `field` is "SAMLResponse" or "SAMLRequest"."""
+    # Fast substring check avoids scanning every <input> tag on large login pages.
+    if field not in html:
+        return None
     inputs = [(match.start(), _read_attributes(match.group(0))) for match in _INPUT.finditer(html)]
     message = next((index for index, attributes in inputs if attributes.get("name") == field), None)
     if message is None:
@@ -112,6 +120,9 @@ _NAMED_ENTITIES = {"amp": "&", "lt": "<", "gt": ">", "quot": '"', "apos": "'"}
 
 
 def decode_entities(text: str) -> str:
+    if "&" not in text:
+        return text
+
     def replace(match: re.Match[str]) -> str:
         body = match.group(1)
         if body[0] == "#":
@@ -123,5 +134,7 @@ def decode_entities(text: str) -> str:
 
 
 def _unescape_js(text: str) -> str:
+    if "\\" not in text:
+        return text
     text = _JS_HEX.sub(lambda match: chr(int(match.group(1), 16)), text)
     return _JS_UNICODE.sub(lambda match: chr(int(match.group(1), 16)), text)

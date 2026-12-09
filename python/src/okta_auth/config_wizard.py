@@ -353,6 +353,9 @@ class ConfigWizard:
                 credential_provider="keyring",
             )
             settings_path = settings.save_settings(saved_settings)
+            from okta_auth.auth import session_store
+
+            session_store.clear_okta_sessions()
             self._print("")
             self._print("Configuration saved.")
             self._print(f"Provider: keyring ({state.keyring_backend})")
@@ -388,6 +391,9 @@ class ConfigWizard:
         )
         env_path = settings.write_op_env_file(saved_settings)
         settings_path = settings.save_settings(saved_settings)
+        from okta_auth.auth import session_store
+
+        session_store.clear_okta_sessions()
         self._print("")
         self._print("Configuration saved.")
         self._print(f"Provider: op (1Password CLI references in {env_path})")

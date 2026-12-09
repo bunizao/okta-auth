@@ -472,3 +472,140 @@ def test_okta_says_when_it_waits_on_1password_and_why_a_read_failed(monkeypatch,
         "op inject exited with status 1" in errors
     )
     assert "dismissed" not in errors
+
+
+def test_okta_help_fast_path_matches_argparse(capsys) -> None:
+    exit_code = cli.main(["--help"])
+    assert exit_code == 0
+    # Normalize line-wrapping differences across Python 3.11/3.12/3.13 and terminal widths.
+    assert " ".join(capsys.readouterr().out.split()) == " ".join(
+        cli.build_parser().format_help().split()
+    )
+
+
+def test_okta_cli_cold_subprocess_list_and_help(tmp_path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "HOME": str(tmp_path)}
+    for args in (["--help"], ["--version"], ["list"]):
+        proc = subprocess.run(
+            [sys.executable, "-m", "okta_auth.cli", *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{args} failed: {proc.stderr}"
+
+
+def test_okta_version_matches_pyproject_and_rejects_trailing_flags(capsys) -> None:
+    import re
+    from pathlib import Path
+
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    match = re.search(r'^version\s*=\s*"([^"]+)"', pyproject.read_text("utf-8"), re.M)
+    assert match is not None
+    expected_version = match.group(1)
+
+    assert cli.main(["--version"]) == 0
+    assert capsys.readouterr().out.strip() == expected_version
+
+    for bad_args in (["--help", "--bogus"], ["-h", "--bogus"], ["--version", "--bogus"]):
+        assert cli.main(bad_args) == 2
+        assert "unrecognized arguments: --bogus" in capsys.readouterr().err
+
+
+def test_okta_config_reset_clears_okta_sessions(monkeypatch, tmp_path) -> None:
+    from okta_auth.core import Cookie
+
+    monkeypatch.setattr(cli.session_store, "SESSIONS_DIR", tmp_path / "sessions")
+    cli.session_store.save_okta_session(
+        [Cookie("sid", "okta-session", "example.okta.com")],
+        username="alice@example.edu",
+        idp_host="example.okta.com",
+        is_default_account=True,
+    )
+    assert len(cli.session_store.read_okta_session()) == 1
+
+    monkeypatch.setattr(cli, "load_settings", lambda: AppSettings(credential_provider="op"))
+    monkeypatch.setattr(
+        cli,
+        "get_store_status",
+        lambda: {"available": False, "backend": None, "error": None},
+    )
+    monkeypatch.setattr(cli, "clear_op_env_file", lambda _s: None)
+    monkeypatch.setattr(cli, "clear_settings", lambda: None)
+
+    assert cli.main(["config", "--reset", "--yes"]) == 0
+    assert cli.session_store.read_okta_session() == []
+
+
+def test_okta_config_reset_reports_okta_session_unlink_failure(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    from pathlib import Path
+
+    from okta_auth.core import Cookie
+
+    monkeypatch.setattr(cli.session_store, "SESSIONS_DIR", tmp_path / "sessions")
+    cli.session_store.save_okta_session(
+        [Cookie("sid", "okta-session", "example.okta.com")],
+        username="alice@example.edu",
+        idp_host="example.okta.com",
+        is_default_account=True,
+    )
+    okta_file = tmp_path / "okta-sessions" / "example.okta.com.json"
+    real_unlink = Path.unlink
+
+    def fail_okta_unlink(self: Path, *args, **kwargs) -> None:
+        if self == okta_file:
+            raise PermissionError("permission denied")
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_okta_unlink)
+    monkeypatch.setattr(cli, "load_settings", lambda: AppSettings(credential_provider="op"))
+    monkeypatch.setattr(
+        cli,
+        "get_store_status",
+        lambda: {"available": False, "backend": None, "error": None},
+    )
+    monkeypatch.setattr(cli, "clear_op_env_file", lambda _s: None)
+    monkeypatch.setattr(cli, "clear_settings", lambda: None)
+
+    assert cli.main(["config", "--reset", "--yes", "--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["deleted"] is False
+    assert "Okta session cleanup failed" in payload["message"]
+
+
+def test_okta_delete_reports_okta_session_unlink_failure(monkeypatch, tmp_path, capsys) -> None:
+    from pathlib import Path
+
+    from okta_auth.core import Cookie
+
+    target = "https://portal.example.edu/"
+    monkeypatch.setattr(cli.session_store, "SESSIONS_DIR", tmp_path / "sessions")
+    cli.session_store.save_session(target, [Cookie("session", "v1", "portal.example.edu")])
+    cli.session_store.save_okta_session(
+        [Cookie("sid", "okta-session", "example.okta.com")],
+        app_url=target,
+        username="alice@example.edu",
+        idp_host="example.okta.com",
+        is_default_account=True,
+    )
+    okta_file = tmp_path / "okta-sessions" / "example.okta.com.json"
+    real_unlink = Path.unlink
+
+    def fail_okta_unlink(self: Path, *args, **kwargs) -> None:
+        if self == okta_file:
+            raise PermissionError("permission denied")
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_okta_unlink)
+
+    assert cli.main(["delete", target, "--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["deleted"] is False
+    assert "Failed to delete session" in payload["message"]
