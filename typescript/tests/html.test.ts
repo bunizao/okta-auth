@@ -80,4 +80,12 @@ describe("readSamlForm", () => {
   it("returns undefined for a page without a SAML response", () => {
     expect(readSamlForm(`<form action="/x"><input name="username"></form>`)).toBeUndefined();
   });
+
+  it("parses SAML forms whose input names contain numeric HTML entities", () => {
+    const html = `<form action="https://sp.example/acs" method="post"><input type="hidden" name="SAML&#82;esponse" value="abc"></form>`;
+    expect(readSamlForm(html)).toEqual({
+      action: "https://sp.example/acs",
+      fields: { SAMLResponse: "abc" },
+    });
+  });
 });

@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { RunOp } from "../src/cli/onepassword.js";
 import { startSetup, type SetupServer } from "../src/cli/setup.js";
+import { saveOktaSession } from "../src/cli/store.js";
 import { totp } from "../src/index.js";
-import { fakeSso, PASSWORD, TARGET, TOTP_SECRET, USERNAME } from "./fake-sso.js";
+import { fakeSso, OKTA, PASSWORD, TARGET, TOTP_SECRET, USERNAME } from "./fake-sso.js";
 
 let home: string;
 let server: SetupServer | undefined;
@@ -136,5 +137,39 @@ describe("okta-auth setup", () => {
     server = await startSetup({ runOp: fakeOp().run });
     await post("api/done", {});
     await expect(server.done).resolves.toBeUndefined();
+  });
+
+  it("test sign-in bypasses cached Okta IdP sessions and rejects an invalid password", async () => {
+    const fake = fakeSso({ now: Date.now });
+    // Pre-seed a valid cached Okta session for USERNAME on disk.
+    await saveOktaSession(
+      [{ name: "sid", value: "okta-session", domain: OKTA, path: "/", secure: true, httpOnly: true }],
+      TARGET,
+      USERNAME,
+      OKTA,
+      { isDefaultAccount: true },
+    );
+
+    const prevUser = process.env.OKTA_USERNAME;
+    const prevPass = process.env.OKTA_PASSWORD;
+    const prevTotp = process.env.OKTA_TOTP_SECRET;
+    process.env.OKTA_USERNAME = USERNAME;
+    process.env.OKTA_PASSWORD = "wrong-password";
+    process.env.OKTA_TOTP_SECRET = TOTP_SECRET;
+    try {
+      server = await startSetup({ runOp: fakeOp().run, fetch: fake.fetch });
+      const stream = await (await post("api/test", { url: TARGET })).text();
+      const events = stream.trim().split("\n").map((line) => JSON.parse(line));
+      expect(events.at(-1)).toMatchObject({ ok: false, code: "credentials_rejected" });
+      expect(fake.requests.some((r) => r.url.pathname === "/idp/idx/identify")).toBe(true);
+      expect(fake.requests.every((r) => !r.cookies.has("sid"))).toBe(true);
+    } finally {
+      if (prevUser === undefined) delete process.env.OKTA_USERNAME;
+      else process.env.OKTA_USERNAME = prevUser;
+      if (prevPass === undefined) delete process.env.OKTA_PASSWORD;
+      else process.env.OKTA_PASSWORD = prevPass;
+      if (prevTotp === undefined) delete process.env.OKTA_TOTP_SECRET;
+      else process.env.OKTA_TOTP_SECRET = prevTotp;
+    }
   });
 });

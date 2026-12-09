@@ -37,15 +37,17 @@ const KEYCHAIN_ACCOUNTS: Record<EnvName, string> = {
 export async function readCredentials(options: ReadOptions = {}): Promise<StoredCredentials> {
   const env = options.env ?? process.env;
   const progress = options.onProgress ?? (() => {});
-  const config = await readConfig();
+  const allFromEnv = Boolean(env.OKTA_USERNAME && env.OKTA_PASSWORD && env.OKTA_TOTP_SECRET);
+  const config = allFromEnv ? { provider: "keyring" as const, opRefs: {} as Partial<Record<EnvName, string>> } : await readConfig();
   const pick = async (name: EnvName) =>
     env[name] || config.opRefs[name] || (config.provider === "keyring" ? await keychain(KEYCHAIN_ACCOUNTS[name]) : undefined);
 
-  const values = {
-    username: await pick("OKTA_USERNAME"),
-    password: await pick("OKTA_PASSWORD"),
-    totp: await pick("OKTA_TOTP_SECRET"),
-  };
+  const [username, password, totp] = await Promise.all([
+    pick("OKTA_USERNAME"),
+    pick("OKTA_PASSWORD"),
+    pick("OKTA_TOTP_SECRET"),
+  ]);
+  const values = { username, password, totp };
   // A TOTP reference is read now only when the secret itself is wanted.
   const toRead = (Object.keys(values) as Array<keyof typeof values>).filter((key) => {
     const value = values[key];
@@ -132,10 +134,13 @@ async function keychain(account: string): Promise<string | undefined> {
 // reads stdin.
 export async function saveToKeychain(values: { username: string; password: string; totpSecret?: string }): Promise<void> {
   if (process.platform !== "darwin") throw new Error("the Keychain is only on macOS; set OKTA_USERNAME and OKTA_PASSWORD instead");
-  await keychainWrite("username", values.username);
-  await keychainWrite("password", values.password);
-  if (values.totpSecret) await keychainWrite("totp_secret", values.totpSecret);
-  else await promisify(execFile)("security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", "totp_secret"]).catch(() => {});
+  await Promise.all([
+    keychainWrite("username", values.username),
+    keychainWrite("password", values.password),
+    values.totpSecret
+      ? keychainWrite("totp_secret", values.totpSecret)
+      : promisify(execFile)("security", ["delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", "totp_secret"]).catch(() => {}),
+  ]);
 }
 
 function keychainWrite(account: string, value: string): Promise<void> {

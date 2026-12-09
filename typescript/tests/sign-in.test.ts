@@ -440,4 +440,122 @@ describe("signIn", () => {
       expect(steps.filter((step) => step.includes(secret))).toEqual([]);
     }
   });
+
+  it("always verifies the target URL after ACS even when ACS lands on the target path with a new cookie", async () => {
+    const myUrl = `https://${SP}/my/`;
+    const { fake, run } = setup();
+    let acsDone = false;
+    fake.setOverride(({ method, url }) => {
+      if (method === "POST" && url.hostname === SP && url.pathname.includes("saml2-acs.php")) {
+        acsDone = true;
+        // Sets a fresh callback-scoped cookie and redirects to /my/, which answers 200 once
+        // even though /my/ itself does not accept the session on a subsequent GET.
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: myUrl,
+            "set-cookie": "callback_only=1; Path=/callback; Secure; HttpOnly",
+          },
+        });
+      }
+      if (method === "GET" && url.href === myUrl && acsDone) {
+        const gets = fake.requests.filter((r) => r.method === "GET" && r.url.href === myUrl).length;
+        if (gets === 2) return new Response("<p>Signed-in callback landing</p>", { status: 200 });
+      }
+      return undefined;
+    });
+    expect((await rejection(run({ url: myUrl }))).code).toBe("handoff_failed");
+    // Initial GET + ACS landing GET + mandatory verification GET to /my/.
+    expect(fake.requests.filter((r) => r.method === "GET" && r.url.href === myUrl)).toHaveLength(3);
+  });
+
+  it("does not skip post-ACS verification when only pre-auth cookies exist", async () => {
+    const myUrl = `https://${SP}/my/`;
+    const { fake, run } = setup();
+    fake.setOverride(({ method, url }) => {
+      // ACS responds 200 OK on /my/ without setting a fresh authenticated cookie
+      // (only the pre-auth MoodleSession=anon cookie from the initial GET exists).
+      if (method === "POST" && url.hostname === SP && url.pathname.includes("saml2-acs.php")) {
+        return new Response(null, { status: 302, headers: { location: myUrl } });
+      }
+      if (method === "GET" && url.href === myUrl && fake.requests.some((r) => r.method === "POST" && r.url.hostname === SP)) {
+        // First hit after ACS returns a 200 interstitial; verification GET redirects back to Okta.
+        const postAcsGets = fake.requests.filter((r) => r.method === "GET" && r.url.href === myUrl).length;
+        if (postAcsGets === 2) return new Response("<p>Completing sign-in...</p>", { status: 200 });
+      }
+      return undefined;
+    });
+    expect((await rejection(run({ url: myUrl }))).code).toBe("handoff_failed");
+  });
+
+  it("does not skip post-ACS verification when ACS stays on an interstitial path even with a new cookie", async () => {
+    const myUrl = `https://${SP}/my/`;
+    const { fake, run } = setup();
+    fake.setOverride(({ method, url }) => {
+      if (method === "POST" && url.hostname === SP && url.pathname.includes("saml2-acs.php")) {
+        return new Response("<p>Continue</p>", {
+          status: 200,
+          headers: { "set-cookie": "interstitial=1; Path=/; Secure; HttpOnly" },
+        });
+      }
+      return undefined;
+    });
+    expect((await rejection(run({ url: myUrl }))).code).toBe("handoff_failed");
+  });
+
+  it("does not mistake a CDN/alias redirect bounce for a signed-in Okta bounce", async () => {
+    const { fake, run } = setup();
+    let bounced = false;
+    fake.setOverride(({ url }) => {
+      if (url.hostname === SP && !bounced) {
+        bounced = true;
+        return new Response(null, { status: 302, headers: { location: "https://cdn.example.edu/bounce" } });
+      }
+      if (url.hostname === "cdn.example.edu") {
+        return new Response(null, { status: 302, headers: { location: TARGET } });
+      }
+      if (url.hostname === SP && bounced) {
+        return new Response("<p>Public page</p>", {
+          status: 200,
+          headers: { "set-cookie": "anon=1; Path=/; Secure; HttpOnly" },
+        });
+      }
+      return undefined;
+    });
+    const error = await rejection(run());
+    expect(error.code).toBe("unexpected_step");
+    expect(fake.requests.some((request) => request.url.hostname === OKTA)).toBe(false);
+  });
+
+  it("defers lazy credentials resolution when Okta already has a session", async () => {
+    let resolved = 0;
+    const { run } = setup({ oktaSession: true });
+    const result = await run({
+      username: undefined,
+      password: undefined,
+      totpSecret: undefined,
+      credentials: async () => {
+        resolved++;
+        return { username: USERNAME, password: PASSWORD, totpSecret: TOTP_SECRET };
+      },
+    });
+    expect(resolved).toBe(0);
+    expect(result.cookies.find((cookie) => cookie.name === "MoodleSession")?.value).toBe("authed");
+  });
+
+  it("calls lazy credentials resolution when Okta requires IDX authentication", async () => {
+    let resolved = 0;
+    const { run } = setup();
+    const result = await run({
+      username: undefined,
+      password: undefined,
+      totpSecret: undefined,
+      credentials: async () => {
+        resolved++;
+        return { username: USERNAME, password: PASSWORD, totpSecret: TOTP_SECRET };
+      },
+    });
+    expect(resolved).toBe(1);
+    expect(result.cookies.find((cookie) => cookie.name === "MoodleSession")?.value).toBe("authed");
+  });
 });

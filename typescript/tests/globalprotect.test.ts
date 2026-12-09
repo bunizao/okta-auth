@@ -169,4 +169,205 @@ describe("signInGlobalProtect", () => {
       `Posting the SAML response to ${GP}`,
     ]);
   });
+
+  it("caches the winning interface and reuses oktaSession without IDX or credentials", async () => {
+    const { fake, run } = setup({ gpSaml: ["portal"] });
+    const first = await run();
+    expect(prelogins(fake.requests)).toEqual(["/ssl-vpn/prelogin.esp", "/global-protect/prelogin.esp"]);
+    expect(first.oktaSession?.map((c) => c.name)).toEqual(["JSESSIONID", "sid"]);
+    // oktaSession is non-enumerable so JSON serialization never leaks it.
+    expect(JSON.stringify(first)).not.toContain("okta-session");
+
+    fake.requests.length = 0;
+    let credLoads = 0;
+    const second = await run({
+      username: undefined,
+      password: undefined,
+      totpSecret: undefined,
+      oktaSession: first.oktaSession,
+      credentials: async () => {
+        credLoads++;
+        return { username: USERNAME, password: PASSWORD, totpSecret: TOTP_SECRET };
+      },
+    });
+    expect(credLoads).toBe(0);
+    expect(prelogins(fake.requests)).toEqual(["/global-protect/prelogin.esp"]);
+    expect(fake.requests.some((r) => r.url.pathname.startsWith("/idp/idx/"))).toBe(false);
+    expect(second.cookie).toBe(GP_COOKIE);
+  });
+
+  it("races portal in parallel when gateway hangs and aborts the hanging gateway", async () => {
+    const { fake, run } = setup({ gpSaml: ["portal"], oktaSession: true });
+    let gatewayAborted = false;
+    const baseFetch = fake.fetch;
+    const slowGatewayFetch: typeof fake.fetch = (input, init) => {
+      if (new URL(input).pathname === "/ssl-vpn/prelogin.esp") {
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            gatewayAborted = true;
+            reject(init.signal?.reason ?? new DOMException("aborted", "AbortError"));
+          });
+        });
+      }
+      return baseFetch(input, init);
+    };
+
+    const t0 = Date.now();
+    const result = await run({ fetch: slowGatewayFetch, hedgeDelayMs: 25 });
+    const elapsed = Date.now() - t0;
+
+    expect(result.interface).toBe("portal");
+    expect(result.cookie).toBe(GP_COOKIE);
+    expect(gatewayAborted).toBe(true);
+    expect(elapsed).toBeLessThan(500);
+    // Gateway was merely aborted (slow), not failed, so portal is NOT cached.
+    expect(result.persistInterface).toBe(false);
+  });
+
+  it("prefers gateway over portal when both offer SAML even if portal responds slightly faster", async () => {
+    const { fake, run } = setup({ gpSaml: ["gateway", "portal"], oktaSession: true });
+    const baseFetch = fake.fetch;
+    const slowerGatewayFetch: typeof fake.fetch = async (input, init) => {
+      if (new URL(input).pathname === "/ssl-vpn/prelogin.esp") {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      return baseFetch(input, init);
+    };
+
+    const result = await run({ fetch: slowerGatewayFetch, hedgeDelayMs: 0 });
+    expect(result.interface).toBe("gateway");
+    expect(result.cookie).toBe(GP_COOKIE);
+  });
+
+  it("propagates abort signal across redirects when aborting a losing prelogin probe", async () => {
+    const { fake, run } = setup({ gpSaml: ["portal"], oktaSession: true });
+    let redirectedAborted = false;
+    const baseFetch = fake.fetch;
+    const redirectHangFetch: typeof fake.fetch = (input, init) => {
+      const path = new URL(input).pathname;
+      if (path === "/ssl-vpn/prelogin.esp") {
+        return Promise.resolve(new Response(null, { status: 302, headers: { location: "/ssl-vpn/prelogin-hop.esp" } }));
+      }
+      if (path === "/ssl-vpn/prelogin-hop.esp") {
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            redirectedAborted = true;
+            reject(init.signal?.reason ?? new DOMException("aborted", "AbortError"));
+          });
+        });
+      }
+      return baseFetch(input, init);
+    };
+
+    const result = await run({ fetch: redirectHangFetch, hedgeDelayMs: 20 });
+    expect(result.interface).toBe("portal");
+    expect(redirectedAborted).toBe(true);
+  });
+
+  it("does not permanently cache portal when gateway was only slow on a previous attempt", async () => {
+    const { fake, run } = setup({ gpSaml: ["gateway", "portal"], oktaSession: true });
+    let hangGateway = true;
+    const baseFetch = fake.fetch;
+    const flakyFetch: typeof fake.fetch = (input, init) => {
+      if (hangGateway && new URL(input).pathname === "/ssl-vpn/prelogin.esp") {
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => {
+            reject(init.signal?.reason ?? new DOMException("aborted", "AbortError"));
+          });
+        });
+      }
+      return baseFetch(input, init);
+    };
+
+    const first = await run({ fetch: flakyFetch, hedgeDelayMs: 20 });
+    expect(first.interface).toBe("portal");
+    expect(first.persistInterface).toBe(false);
+
+    hangGateway = false;
+    fake.requests.length = 0;
+    const second = await run({ fetch: flakyFetch, hedgeDelayMs: 200 });
+    expect(second.interface).toBe("gateway");
+    expect(prelogins(fake.requests)).toEqual(["/ssl-vpn/prelogin.esp"]);
+  });
+
+  it("transfers all host-scoped cookies from the winning probe including redirect hosts and discards the loser's jar", async () => {
+    const { fake, run } = setup({ gpSaml: ["gateway"], oktaSession: true });
+    const regionalHost = "vpn-eu.example.edu";
+    let regionalCookieSentToAcs = false;
+    let loserCookieSeen = false;
+    const baseFetch = fake.fetch;
+    const redirectProbeFetch: typeof fake.fetch = async (input, init) => {
+      const url = new URL(input);
+      const cookieHdr = new Headers(init.headers).get("cookie") ?? "";
+      if (cookieHdr.includes("loser_tx=1")) loserCookieSeen = true;
+
+      if (url.hostname === GP && url.pathname === "/ssl-vpn/prelogin.esp") {
+        // Primary gateway redirects to regional host which sets a transaction cookie and answers SAML.
+        return new Response(null, {
+          status: 302,
+          headers: { location: `https://${regionalHost}/ssl-vpn/prelogin.esp` },
+        });
+      }
+      if (url.hostname === regionalHost && url.pathname === "/ssl-vpn/prelogin.esp") {
+        const real = await baseFetch(`https://${GP}/ssl-vpn/prelogin.esp`, {
+          ...init,
+          method: "POST",
+          headers: { "user-agent": "PAN GlobalProtect" },
+          body: new URLSearchParams({ clientos: "Mac" }),
+        });
+        const headers = new Headers(real.headers);
+        headers.append("set-cookie", "regional_tx=eu123; Path=/; Secure; HttpOnly");
+        return new Response(await real.text(), { status: real.status, headers });
+      }
+      if (url.hostname === GP && url.pathname === "/global-protect/prelogin.esp") {
+        // Losing portal probe sets a cookie before failing without SAML.
+        return new Response("<prelogin-response><status>Error</status></prelogin-response>", {
+          status: 200,
+          headers: { "set-cookie": "loser_tx=1; Path=/; Secure; HttpOnly" },
+        });
+      }
+      if (url.hostname === OKTA && url.pathname.includes("/sso/saml")) {
+        const real = await baseFetch(input, init);
+        const body = (await real.text()).replaceAll(GP, regionalHost);
+        return new Response(body, { status: real.status, headers: real.headers });
+      }
+      if (url.hostname === regionalHost && url.pathname === "/SAML20/SP/ACS") {
+        regionalCookieSentToAcs = cookieHdr.includes("regional_tx=eu123");
+        return baseFetch(`https://${GP}/SAML20/SP/ACS`, init);
+      }
+      return baseFetch(input, init);
+    };
+
+    const result = await run({ fetch: redirectProbeFetch, hedgeDelayMs: 0 });
+    expect(result.interface).toBe("gateway");
+    expect(result.cookie).toBe(GP_COOKIE);
+    expect(regionalCookieSentToAcs).toBe(true);
+    expect(loserCookieSeen).toBe(false);
+  });
+
+  it("rejects cleanly instead of hanging when onProgress throws during the dual-interface race", async () => {
+    // Throw on the first probe's onProgress.
+    const { run: runFirst } = setup();
+    await expect(
+      runFirst({
+        hedgeDelayMs: 0,
+        onProgress: () => {
+          throw new Error("progress-first-boom");
+        },
+      }),
+    ).rejects.toThrow("progress-first-boom");
+
+    // Throw on the second (hedged) probe's onProgress.
+    const { run: runSecond } = setup({ gpSaml: ["portal"] });
+    let calls = 0;
+    await expect(
+      runSecond({
+        hedgeDelayMs: 0,
+        onProgress: () => {
+          calls++;
+          if (calls === 2) throw new Error("progress-second-boom");
+        },
+      }),
+    ).rejects.toThrow("progress-second-boom");
+  });
 });
