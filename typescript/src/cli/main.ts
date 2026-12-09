@@ -6,7 +6,7 @@ import type { GlobalProtectInterface } from "../globalprotect.js";
 import type { LoginCredentials } from "./login.js";
 
 // Stamped from package.json by `npm run build` so `--version` has zero extra module or disk I/O.
-const VERSION = "0.3.1";
+const VERSION = "0.4.0";
 const EXPORT_FLAG = "dangerously-print-password-and-totp-secret";
 
 const USAGE = `Usage: okta-auth <command> [--json]

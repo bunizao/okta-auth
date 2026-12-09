@@ -1,6 +1,6 @@
 [project]
 name = "okta-auth-cli"
-version = "0.3.0"
+version = "0.4.0"
 description = "Sign in to SAML apps and GlobalProtect behind Okta Identity Engine over plain HTTP, with a CLI and an MCP server"
 readme = "README.md"
 requires-python = ">=3.11"
