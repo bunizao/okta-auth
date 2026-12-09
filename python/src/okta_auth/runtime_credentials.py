@@ -30,6 +30,7 @@ class RuntimeCredentials:
     # current code through it, so the secret itself stays in 1Password.
     totp_ref: str | None
     settings: AppSettings
+    provider_error: str | None = None
 
     def totp_code(
         self, progress: Callable[[str], None] | None = None
@@ -103,6 +104,7 @@ def resolve_credentials(
         for label, value in values.items()
         if value and onepassword.is_op_ref(value) and (label != "TOTP secret" or read_totp_secret)
     ]
+    provider_error: str | None = None
     if to_read:
         what = to_read[0] if len(to_read) == 1 else f"{', '.join(to_read[:-1])} and {to_read[-1]}"
         if progress:
@@ -111,8 +113,9 @@ def resolve_credentials(
             read = onepassword.read_refs([values[label] or "" for label in to_read])
             values.update(zip(to_read, read, strict=True))
         except onepassword.OpError as error:
+            provider_error = f"Could not read the {what} from 1Password: {error}"
             if progress:
-                progress(f"Could not read the {what} from 1Password: {error}")
+                progress(provider_error)
             values.update((label, None) for label in to_read)
 
     totp_value = values["TOTP secret"]
@@ -123,6 +126,7 @@ def resolve_credentials(
         totp_secret=onepassword.totp_secret_of(totp_value) if totp_value and not totp_ref else None,
         totp_ref=totp_ref,
         settings=current_settings,
+        provider_error=provider_error,
     )
 
 

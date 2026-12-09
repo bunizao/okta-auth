@@ -218,7 +218,11 @@ async def _ensure_login_async(
                 }
         credentials = _attr("resolve_credentials")()
         if not credentials.username or not credentials.password:
-            raise OktaAdapterError(_missing_credentials_message(credentials.settings))
+            raise OktaAdapterError(
+                _missing_credentials_message(
+                    credentials.settings, getattr(credentials, "provider_error", None)
+                )
+            )
         result = await login_fn(
             url=url,
             username=credentials.username,
@@ -272,7 +276,11 @@ async def _ensure_login_async(
             async def lazy_credentials() -> Credentials:
                 resolved = _attr("resolve_credentials")()
                 if not resolved.username or not resolved.password:
-                    raise OktaAdapterError(_missing_credentials_message(resolved.settings))
+                    raise OktaAdapterError(
+                        _missing_credentials_message(
+                            resolved.settings, getattr(resolved, "provider_error", None)
+                        )
+                    )
                 return Credentials(
                     resolved.username,
                     resolved.password,
@@ -291,7 +299,11 @@ async def _ensure_login_async(
         else:
             credentials = _attr("resolve_credentials")()
             if not credentials.username or not credentials.password:
-                raise OktaAdapterError(_missing_credentials_message(credentials.settings))
+                raise OktaAdapterError(
+                    _missing_credentials_message(
+                        credentials.settings, getattr(credentials, "provider_error", None)
+                    )
+                )
             result = await login_mod.perform_login(
                 url=url,
                 username=credentials.username,
@@ -321,7 +333,10 @@ def _invalidate_cache_for_url(url: str) -> None:
         _COOKIE_FILE_CACHE.pop(path, None)
 
 
-def _missing_credentials_message(app_settings: AppSettings) -> str:
+def _missing_credentials_message(
+    app_settings: AppSettings,
+    provider_error: str | None = None,
+) -> str:
     provider_hint = "run `okta config`."
     if app_settings.credential_provider == "op" and app_settings.op_env_file:
         provider_hint = (
@@ -329,10 +344,13 @@ def _missing_credentials_message(app_settings: AppSettings) -> str:
             f"{app_settings.op_env_file} -- <your command>` so OKTA_* variables are available."
         )
 
-    return (
+    message = (
         "okta-auth could not resolve credentials. Set OKTA_USERNAME / OKTA_PASSWORD, "
         f"or {provider_hint}"
     )
+    if provider_error:
+        return f"{provider_error}. {message}"
+    return message
 
 
 @lru_cache(maxsize=64)

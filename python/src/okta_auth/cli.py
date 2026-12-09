@@ -161,6 +161,9 @@ def build_parser() -> argparse.ArgumentParser:
     cookies_parser = subparsers.add_parser("cookies", help="Show cookies from a stored session.")
     cookies_parser.add_argument("url", help="URL whose session cookies should be shown.")
     cookies_parser.add_argument("--domain", help="Optional domain substring filter.")
+    cookies_parser.add_argument(
+        "--header", action="store_true", help="Print matching live cookies as a Cookie header."
+    )
     cookies_parser.add_argument("--json", action="store_true", help="Print raw JSON output.")
 
     gp_parser = subparsers.add_parser(
@@ -274,11 +277,14 @@ def _parse_fast_cookies(rest: list[str]) -> Any:
     url: str | None = None
     domain: str | None = None
     use_json = False
+    use_header = False
     i = 0
     while i < len(rest):
         arg = rest[i]
         if arg == "--json":
             use_json = True
+        elif arg == "--header":
+            use_header = True
         elif arg == "--domain" and i + 1 < len(rest):
             domain = rest[i + 1]
             i += 1
@@ -293,7 +299,19 @@ def _parse_fast_cookies(rest: list[str]) -> Any:
         i += 1
     if url is None:
         return None
-    return _SimpleArgs(command="cookies", url=url, domain=domain, json=use_json)
+    return _SimpleArgs(command="cookies", url=url, domain=domain, header=use_header, json=use_json)
+
+
+def _dump_json(payload: Any) -> str:
+    import json
+
+    if sys.stdout.isatty():
+        return json.dumps(payload, indent=2)
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def _quiet_progress(_message: str) -> None:
+    pass
 
 
 def _run_sync(args: argparse.Namespace) -> int:
@@ -345,34 +363,53 @@ async def _run_login(args: argparse.Namespace) -> int:
         and not args.password
         and bool(store.read_okta_session(url, username=req_user, explicit_credentials=explicit))
     )
-    if defer_creds:
-        from okta_auth.core.idx import Credentials
+    progress = _quiet_progress if args.json else _show_progress
+    try:
+        if defer_creds:
+            from okta_auth.core.idx import Credentials
 
-        async def lazy_credentials() -> Credentials:
-            username, password, totp_secret, totp_code = _resolve_credentials(args, stored_settings)
-            return Credentials(username, password, totp_secret, totp_code)
+            async def lazy_credentials() -> Credentials:
+                username, password, totp_secret, totp_code = _resolve_credentials(
+                    args, stored_settings, progress=progress
+                )
+                return Credentials(username, password, totp_secret, totp_code)
 
-        result = await perform_login_fn(
-            url=url,
-            credentials_resolver=lazy_credentials,
-            progress=_show_progress,
-            is_default_account=not explicit,
+            result = await perform_login_fn(
+                url=url,
+                credentials_resolver=lazy_credentials,
+                progress=progress,
+                is_default_account=not explicit,
+            )
+        else:
+            username, password, totp_secret, totp_code, from_store = (
+                _resolve_credentials_with_source(args, stored_settings, progress=progress)
+            )
+            login_kwargs: dict[str, Any] = {
+                "url": url,
+                "username": username,
+                "password": password,
+                "totp_secret": totp_secret,
+                "totp_code": totp_code,
+                "progress": progress,
+            }
+            if is_real_login:
+                login_kwargs["is_default_account"] = not explicit and from_store
+            result = await perform_login_fn(**login_kwargs)
+    except SystemExit as exc:
+        if not args.json or not isinstance(exc.code, str):
+            raise
+        return _print_result(
+            {
+                "success": False,
+                "domain_key": None,
+                "message": exc.code,
+                "url": _strip_query_string(url),
+            },
+            use_json=True,
+            success_key="success",
+            success_text="",
+            failure_text=exc.code,
         )
-    else:
-        username, password, totp_secret, totp_code, from_store = _resolve_credentials_with_source(
-            args, stored_settings
-        )
-        login_kwargs: dict[str, Any] = {
-            "url": url,
-            "username": username,
-            "password": password,
-            "totp_secret": totp_secret,
-            "totp_code": totp_code,
-            "progress": _show_progress,
-        }
-        if is_real_login:
-            login_kwargs["is_default_account"] = not explicit and from_store
-        result = await perform_login_fn(**login_kwargs)
     exit_code = _print_result(
         result,
         use_json=args.json,
@@ -518,8 +555,6 @@ async def _run_globalprotect(args: argparse.Namespace) -> int:
         store.save_gp_interface(args.server, result.interface)
 
     # The same keys the TypeScript CLI prints, so wrapper scripts work with either.
-    import json
-
     payload = {
         "server": args.server,
         "interface": result.interface,
@@ -527,13 +562,14 @@ async def _run_globalprotect(args: argparse.Namespace) -> int:
         "cookieName": result.cookie_name,
         "cookie": result.cookie,
     }
-    print(json.dumps(payload, indent=2))
+    print(_dump_json(payload))
     return 0
 
 
 async def _run_check(args: argparse.Namespace) -> int:
     _warn_ignored(args, "timeout_ms")
-    result = await _attr("verify_session")(url=args.url)
+    lookup_url = _attr("session_store").normalize_lookup_url(args.url)
+    result = _sanitize_payload(await _attr("verify_session")(url=lookup_url), raw_url=args.url)
     return _print_result(
         result,
         use_json=args.json,
@@ -544,12 +580,10 @@ async def _run_check(args: argparse.Namespace) -> int:
 
 
 def _run_list(args: argparse.Namespace) -> int:
-    sessions = _attr("session_store").list_sessions()
+    sessions = [_sanitize_payload(s) for s in _attr("session_store").list_sessions()]
     payload = {"count": len(sessions), "sessions": sessions}
     if args.json:
-        import json
-
-        print(json.dumps(payload, indent=2))
+        print(_dump_json(payload))
         return 0
 
     if not sessions:
@@ -567,56 +601,154 @@ def _run_list(args: argparse.Namespace) -> int:
 
 
 def _run_delete(args: argparse.Namespace) -> int:
+    store = _attr("session_store")
+    safe_url = _strip_query_string(args.url)
     try:
-        deleted = _attr("session_store").delete_session(args.url)
+        deleted = store.delete_session(args.url)
     except OSError as exc:
-        payload = {
-            "deleted": False,
-            "message": f"Failed to delete session: {exc}",
-            "url": args.url,
-        }
+        err_message = store.redact_userinfo_in_text(f"Failed to delete session: {exc}", args.url)
         return _print_result(
-            payload,
+            {
+                "deleted": False,
+                "message": err_message,
+                "url": safe_url,
+            },
             use_json=args.json,
             success_key="deleted",
-            success_text=payload["message"],
-            failure_text=payload["message"],
+            success_text=err_message,
+            failure_text=err_message,
         )
-    payload = {
-        "deleted": deleted,
-        "message": "Session deleted" if deleted else "No session found for this URL",
-        "url": args.url,
-    }
+    message = "Session deleted" if deleted else "No session found for this URL"
     return _print_result(
-        payload,
+        {
+            "deleted": deleted,
+            "message": message,
+            "url": safe_url,
+        },
         use_json=args.json,
         success_key="deleted",
-        success_text=payload["message"],
-        failure_text=payload["message"],
+        success_text=message,
+        failure_text=message,
     )
+
+
+def _strip_query_string(url: str) -> str:
+    if not url:
+        return url
+    from urllib.parse import urlsplit, urlunsplit
+
+    normalized = _attr("session_store").normalize_lookup_url(url)
+    parsed = urlsplit(normalized)
+    netloc = parsed.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[1]
+    return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+
+
+def _sanitize_payload(payload: dict[str, Any], *, raw_url: str | None = None) -> dict[str, Any]:
+    updated: dict[str, Any] | None = None
+    payload_url = payload.get("url")
+    source_url = (
+        raw_url if raw_url is not None else (payload_url if isinstance(payload_url, str) else None)
+    )
+    raw_domain_key = payload.get("domain_key")
+    source_domain_key = raw_domain_key if isinstance(raw_domain_key, str) else None
+    if isinstance(payload_url, str):
+        safe_url = _strip_query_string(payload_url)
+        if safe_url != payload_url:
+            updated = {**payload, "url": safe_url}
+    if source_domain_key is not None and "@" in source_domain_key:
+        safe_domain_key = source_domain_key.rsplit("@", 1)[1]
+        updated = {**(updated or payload), "domain_key": safe_domain_key}
+    for text_key in ("message", "error"):
+        raw_text = payload.get(text_key)
+        if isinstance(raw_text, str):
+            safe_text = _attr("session_store").redact_userinfo_in_text(
+                raw_text, source_url, source_domain_key
+            )
+            if safe_text != raw_text:
+                updated = {**(updated or payload), text_key: safe_text}
+    return updated if updated is not None else payload
 
 
 def _run_cookies(args: argparse.Namespace) -> int:
     import json
+    import time
+    from urllib.parse import urlsplit
 
-    session_path = _attr("session_store").get_session_path(args.url)
+    store = _attr("session_store")
+    safe_url = _strip_query_string(args.url)
+    lookup_url = store.normalize_lookup_url(args.url)
+    session_path = store.get_session_path(lookup_url)
     if not session_path:
-        payload = {"error": "No stored session found for this URL", "url": args.url}
-        print(json.dumps(payload, indent=2) if args.json else payload["error"], file=sys.stderr)
+        err_payload = {"error": "No stored session found for this URL", "url": safe_url}
+        print(_dump_json(err_payload) if args.json else err_payload["error"], file=sys.stderr)
         return 1
 
-    with open(session_path, "r", encoding="utf-8") as file:
-        data = json.load(file)
+    try:
+        with open(session_path, "r", encoding="utf-8") as file:
+            data = json.load(file)
+    except Exception as exc:
+        err_msg = store.redact_userinfo_in_text(f"Failed to read session file: {exc}", args.url)
+        err_payload = {"error": err_msg, "url": safe_url}
+        print(_dump_json(err_payload) if args.json else err_msg, file=sys.stderr)
+        return 1
 
-    cookies = data.get("cookies", [])
-    if args.domain:
-        cookies = [
-            cookie for cookie in cookies if args.domain.lower() in cookie.get("domain", "").lower()
-        ]
+    now = time.time()
+    raw_cookies = (data.get("cookies") or []) if isinstance(data, dict) else []
+    cookies = []
+    for cookie in raw_cookies:
+        if not isinstance(cookie, dict):
+            continue
+        exp = cookie.get("expires")
+        if not isinstance(exp, bool) and isinstance(exp, (int, float)) and exp > 0 and exp <= now:
+            continue
+        if args.domain and args.domain.lower() not in str(cookie.get("domain", "")).lower():
+            continue
+        cookies.append(cookie)
 
-    payload = {"count": len(cookies), "cookies": cookies, "url": args.url}
+    if getattr(args, "header", False):
+        parsed = urlsplit(lookup_url)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        req_path = store.encoded_request_path(lookup_url)
+        # Exact-host matching only (consistent with okta_auth's host-scoped cookie policy),
+        # deduplicated by (name, path) and ordered longest path first.
+        by_key: dict[tuple[str, str], tuple[str, str, str]] = {}
+        if host:
+            for cookie in cookies:
+                name = cookie.get("name")
+                value = cookie.get("value")
+                if not isinstance(name, str) or not name or not isinstance(value, str):
+                    continue
+                if cookie.get("secure") is True and scheme != "https":
+                    continue
+                domain = str(cookie.get("domain") or "").lstrip(".").lower()
+                if not domain or domain != host:
+                    continue
+                path = str(cookie.get("path") or "/")
+                if req_path == path or (
+                    req_path.startswith(path) and (path.endswith("/") or req_path[len(path)] == "/")
+                ):
+                    by_key[(name, path)] = (name, value, path)
+        matched = sorted(by_key.values(), key=lambda entry: len(entry[2]), reverse=True)
+        if not matched:
+            msg = "No live cookies match this URL"
+            print(
+                _dump_json({"error": msg, "url": safe_url}) if args.json else msg,
+                file=sys.stderr,
+            )
+            return 1
+        header = "; ".join(f"{name}={value}" for name, value, _ in matched)
+        if args.json:
+            print(_dump_json({"count": len(matched), "header": header, "url": safe_url}))
+        else:
+            print(header)
+        return 0
+
+    payload = {"count": len(cookies), "cookies": cookies, "url": safe_url}
     if args.json:
-        print(json.dumps(payload, indent=2))
+        print(_dump_json(payload))
         return 0
 
     print(f"Cookies: {len(cookies)}")
@@ -631,9 +763,7 @@ def _run_config(args: argparse.Namespace) -> int:
     if args.reset:
         return _reset_config(args)
     if args.json:
-        import json
-
-        print(json.dumps({"error": "--json is only supported with --show or --reset"}, indent=2))
+        print(_dump_json({"error": "--json is only supported with --show or --reset"}))
         return 1
     return _attr("ConfigWizard")(provider=args.provider).run()
 
@@ -687,8 +817,12 @@ def _run_export(args: argparse.Namespace) -> int:
 
 
 def _resolve_credentials_with_source(
-    args: argparse.Namespace, stored_settings: AppSettings
+    args: argparse.Namespace,
+    stored_settings: AppSettings,
+    *,
+    progress: Callable[[str], None] | None = None,
 ) -> tuple[str, str, str | None, Callable[[], Awaitable[str]] | None, bool]:
+    active_progress = _show_progress if progress is None else progress
     has_all_direct = bool(
         (args.username or os.environ.get("OKTA_USERNAME"))
         and (args.password or os.environ.get("OKTA_PASSWORD"))
@@ -706,12 +840,25 @@ def _resolve_credentials_with_source(
         explicit_totp_secret=args.totp_secret,
         app_settings=stored_settings,
         stored_credentials=stored_credentials,
-        progress=_show_progress,
+        progress=active_progress,
     )
+    provider_error = getattr(credentials, "provider_error", None)
+    if provider_error and active_progress is _quiet_progress and sys.stdin.isatty():
+        print(f"okta: {provider_error}", file=sys.stderr, flush=True)
     from_store = bool(credentials.username)
-    username = _require_value(credentials.username, "Username", secret=False)
-    password = _require_value(credentials.password, "Password", secret=True)
-    totp_code = credentials.totp_code(_show_progress)
+    username = _require_value(
+        credentials.username,
+        "Username",
+        secret=False,
+        provider_error=provider_error,
+    )
+    password = _require_value(
+        credentials.password,
+        "Password",
+        secret=True,
+        provider_error=provider_error,
+    )
+    totp_code = credentials.totp_code(active_progress)
     # With a TOTP field in 1Password there's nothing to ask for.
     totp_secret = (
         None if totp_code else _prompt_optional_value(credentials.totp_secret, "TOTP secret")
@@ -720,10 +867,13 @@ def _resolve_credentials_with_source(
 
 
 def _resolve_credentials(
-    args: argparse.Namespace, stored_settings: AppSettings
+    args: argparse.Namespace,
+    stored_settings: AppSettings,
+    *,
+    progress: Callable[[str], None] | None = None,
 ) -> tuple[str, str, str | None, Callable[[], Awaitable[str]] | None]:
     username, password, totp_secret, totp_code, _ = _resolve_credentials_with_source(
-        args, stored_settings
+        args, stored_settings, progress=progress
     )
     return username, password, totp_secret, totp_code
 
@@ -744,10 +894,18 @@ def _warn_ignored(args: argparse.Namespace, *names: str) -> None:
             )
 
 
-def _require_value(value: str | None, label: str, *, secret: bool) -> str:
+def _require_value(
+    value: str | None,
+    label: str,
+    *,
+    secret: bool,
+    provider_error: str | None = None,
+) -> str:
     if value:
         return value
     if not sys.stdin.isatty():
+        if provider_error:
+            raise SystemExit(f"{provider_error}. {label} is required in non-interactive mode.")
         raise SystemExit(f"{label} is required in non-interactive mode.")
 
     while True:
@@ -816,9 +974,7 @@ def _show_config_status(*, use_json: bool) -> int:
     }
 
     if use_json:
-        import json
-
-        print(json.dumps(payload, indent=2))
+        print(_dump_json({k: v for k, v in payload.items() if v is not None}))
         return 0
 
     print(f"Credential provider: {payload['credential_provider']}")
@@ -851,9 +1007,7 @@ def _reset_config(args: argparse.Namespace) -> int:
         if confirmed not in {"y", "yes"}:
             message = "Reset cancelled."
             if args.json:
-                import json
-
-                print(json.dumps({"deleted": False, "message": message}, indent=2))
+                print(_dump_json({"deleted": False, "message": message}))
             else:
                 print(message)
             return 1
@@ -892,9 +1046,7 @@ def _reset_config(args: argparse.Namespace) -> int:
         )
     payload = {"deleted": deleted, "message": message}
     if args.json:
-        import json
-
-        print(json.dumps(payload, indent=2))
+        print(_dump_json(payload))
     else:
         stream = sys.stdout if deleted else sys.stderr
         print(payload["message"], file=stream)
@@ -909,11 +1061,10 @@ def _print_result(
     success_text: str,
     failure_text: str,
 ) -> int:
-    success = bool(payload.get(success_key))
+    sanitized = _sanitize_payload(payload)
+    success = bool(sanitized.get(success_key))
     if use_json:
-        import json
-
-        print(json.dumps(payload, indent=2))
+        print(_dump_json(sanitized))
     else:
         stream = sys.stdout if success else sys.stderr
         print(success_text if success else failure_text, file=stream)
